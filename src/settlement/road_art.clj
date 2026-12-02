@@ -133,3 +133,51 @@
           output)))))
 
 (def image (memoize raster))
+
+(def meadow-image
+  (memoize
+   (fn [[x y :as p]]
+     (when-let [^BufferedImage road (image p)]
+       (let [side (* 2 size)
+             ^ints pixels (.getRGB road 0 0 side side nil 0 side)
+             result (BufferedImage. side side BufferedImage/TYPE_INT_ARGB_PRE)]
+         (doseq [u (range 0 side 2) v (range 0 side 2)
+                 :let [color (aget pixels (+ u (* v side)))
+                       alpha (unsigned-bit-shift-right color 24)]
+                 :when (pos? alpha)]
+           (let [speck? (zero? (mod (hash [(+ (* x size) (quot u 2)) (+ (* y size) (quot v 2))]) 23))
+                 rgb (bit-and color 0xFFFFFF)
+                 adjusted (if (and (= alpha 255) speck?) (+ rgb 0x0F0F0C) rgb)
+                 packed (unchecked-int (bit-or (bit-shift-left (if (= alpha 255) 255 (quot (* 4 alpha) 5)) 24)
+                                               adjusted))]
+             (doseq [du [0 1] dv [0 1]]
+               (aset-int pixels (+ u du (* (+ v dv) side)) packed))))
+         (.setRGB result 0 0 side side pixels 0 side)
+         result)))))
+
+(def final-image
+  (memoize
+   (fn [[x y :as p]]
+     (when-let [^BufferedImage road (meadow-image p)]
+       (let [^ints source (.getRGB road 0 0 64 64 nil 0 64)
+             result (BufferedImage. 64 64 BufferedImage/TYPE_INT_ARGB_PRE)
+             ^ints pixels (aclone source)]
+         (doseq [v (range 1 63) u (range 1 63)
+                 :let [i (+ u (* v 64))
+                       alpha (bit-and 255 (unsigned-bit-shift-right (aget source i) 24))]
+                 :when (and (< alpha 255)
+                            (or (pos? alpha)
+                                (not (zero? (bit-or (aget source (- i 64))
+                                                   (aget source (dec i))
+                                                   (aget source (inc i))
+                                                   (aget source (+ i 64)))))))]
+           (let [patch (mod (hash [(quot (+ (* x 64) u) 3) (quot (+ (* y 64) v) 3)]) 19)
+                 shoulder (if (zero? alpha)
+                            (if (< patch 8)
+                              (bit-or (bit-shift-left (+ 18 patch) 24) 0x827752)
+                              0)
+                            (bit-or (bit-shift-left (quot (* alpha (+ 66 patch)) 100) 24)
+                                    (bit-and (aget source i) 0xFFFFFF)))]
+             (aset-int pixels i (unchecked-int shoulder))))
+         (.setRGB result 0 0 64 64 pixels 0 64)
+         result)))))

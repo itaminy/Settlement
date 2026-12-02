@@ -4,7 +4,11 @@
             [settlement.visual-v5 :as v5]
             [settlement.visual-v6 :as v6]
             [settlement.massive-mountain :as mountain]
+            [settlement.mountain-system :as mountain-system]
             [settlement.desert-canyon :as canyon]
+            [settlement.canyon-system :as canyon-system]
+            [settlement.southern :as southern]
+            [settlement.settlement-design :as design]
             [clojure.set :as set])
   (:import [java.util Random Collections ArrayList]))
 
@@ -305,9 +309,257 @@
   (binding [road-cells base-road-cells starter-resources (binding [road-cells base-road-cells] (generate-starters))]
     (generate-base-objects)))
 
-(defn generate-objects [] (add-canyon-objects (legacy-objects)))
+(defn- add-southern [objects]
+  (if-not southern/enabled?
+    {:objects objects}
+    (let [field (southern/field objects road-cells)
+          reachable (reachable-cells objects spawn-position)
+          candidates (into #{} (keep (fn [[cell info]] (when (:candidate info) cell))) field)
+          walls (loop [walls candidates]
+                  (let [reached (reachable-cells (into objects (zipmap walls (repeat :terrain-blocked)))
+                                                 spawn-position)
+                        stranded (set/difference reachable walls reached)
+                        inaccessible (for [[cell kind] objects
+                                           :when (and (#{:tree :stone} kind)
+                                                      (some reachable (neighbors cell))
+                                                      (not-any? reached (neighbors cell)))]
+                                       cell)
+                        remove-walls (into #{} (mapcat neighbors) (concat stranded inaccessible))]
+                    (if (empty? remove-walls)
+                      walls
+                      (recur (set/difference walls remove-walls)))))]
+      {:objects (into objects (zipmap walls (repeat :terrain-blocked)))
+       :southern (into {} (map (fn [[cell info]] [cell (assoc (dissoc info :candidate) :blocked (contains? walls cell))])) field)})))
+
+(defn- add-mountain-system [{:keys [objects] :as world}]
+  (if-not mountain-system/enabled?
+    world
+    (let [reached (reachable-cells objects spawn-position)
+          resources (for [[p kind] objects
+                          :when (and (#{:tree :stone} kind) (some reached (neighbors p)))] p)
+          reserved (into (set road-cells)
+                         (concat landscape/wet-cells landscape/bridge-cells landscape/camps
+                                 mountain/trail mountain/platforms (keys mountain/props)
+                                 (for [[p kind] objects :when (not= kind :terrain-blocked)] p)))
+          safe? (fn [walls]
+                  (let [after (reachable-cells (into objects (zipmap walls (repeat :terrain-blocked)))
+                                               spawn-position)]
+                    (and (every? #(or (walls %) (after %)) reached)
+                         (every? #(some after (neighbors %)) resources))))
+          plan (mountain-system/accept-sites
+                [["assembly-chain" [18 79]] ["ridge-snow" [13 93]]
+                 ["ridge-branch" [13 68]] ["foothill-rib" [5 57]]
+                 ["cliff-long" [19 61]] ["ridge-curved" [24 88]]
+                 ["scree-fan" [15 54]] ["scree-rubble" [17 57]]
+                 ["foothill-scree" [34 83]] ["cliff-notch" [10 84]]
+                 ["rock-needle" [4 68]] ["rock-slab" [32 96]]]
+                reserved safe?)]
+      (assoc world :mountain-system plan
+             :objects (into objects (zipmap (:walls plan) (repeat :terrain-blocked)))))))
+
+(defn mountain-region-plan
+  "Plan dry valley positions for resources while retaining their count and type."
+  [objects]
+  (let [fixed (into (set road-cells)
+                    (concat landscape/wet-cells landscape/bridge-cells landscape/camps
+                            mountain/trail mountain/platforms (keys mountain/props)
+                            (keep (fn [[p kind]] (when-not (#{:tree :stone :terrain-blocked} kind) p))
+                                  objects)))
+        bare (mountain-system/geography fixed)
+        resources (sort-by key (filter (fn [[p kind]]
+                                        (and (#{:tree :stone} kind)
+                                             (> (get-in bare [p :height] 0) 0.65)))
+                                      objects))
+        floor (into #{} (keep (fn [[p {:keys [height]}]]
+                                (when (and (< height 0.18) (not (fixed p))) p))) bare)
+        [objects moved] (reduce
+                         (fn [[placed moves] [[sx sy :as source] kind]]
+                           (let [reachable (reachable-cells placed spawn-position)
+                                 entrances (for [[p entry] placed
+                                                 :when (and (#{:tree :stone} entry) (not= p source)
+                                                            (some reachable (neighbors p)))]
+                                             (neighbors p))
+                                 choices (sort-by (fn [[x y :as p]] [(+ (abs (- x sx)) (abs (- y sy))) p])
+                                                  (filter reachable floor))
+                                 target (some (fn [p]
+                                                (let [next (-> placed (dissoc source) (assoc p kind))
+                                                      reached (reachable-cells next spawn-position)]
+                                                  (when (and (some reached (neighbors p))
+                                                             (every? #(or (= p %) (reached %)) reachable)
+                                                             (every? #(some reached %) entrances))
+                                                    p)))
+                                              choices)]
+                             (if target
+                               [(-> placed (dissoc source) (assoc target kind)) (assoc moves source target)]
+                               [placed moves])))
+                         [objects {}] resources)
+        protected (into fixed (keep (fn [[p kind]] (when (#{:tree :stone} kind) p))) objects)]
+    {:objects objects :relocations moved :field (mountain-system/geography protected)}))
+
+(defn- region-collisions [{:keys [objects field] :as plan}]
+  (let [base (into {} (remove (fn [[p kind]]
+                               (and (= kind :terrain-blocked) (mountain-system/southwest? p))))
+                   objects)
+        routes (into (set mountain/trail) (concat mountain/platforms landscape/bridge-cells))
+        entrances (vec (for [[p kind] base :when (#{:tree :stone} kind)] (neighbors p)))
+        stairways (filterv (fn [{:keys [steps platform]}] (not-any? base (concat steps platform)))
+                           mountain-system/stairways)
+        landings (into #{} (mapcat #(concat (:steps %) (:platform %))) stairways)
+        candidates (into #{} (keep (fn [[p {:keys [protected?]}]]
+                                     (when (and (not protected?) (not (base p))
+                                                (not (landings p))
+                                                (>= (mountain-system/surface-height p) 0.8)) p)))
+                         field)
+        initial-reach (reachable-cells base spawn-position)
+        entrances (filterv #(some initial-reach %) entrances)]
+    (loop [walls candidates]
+      (let [placed (into base (zipmap walls (repeat :terrain-blocked)))
+            reached (reachable-cells placed spawn-position)
+            stranded (set/difference initial-reach reached walls)
+            cut (into #{} (filter walls)
+                      (concat routes (mapcat neighbors stranded)
+                              (mapcat identity (remove #(some reached %) entrances))))]
+        (if (seq cut)
+          (recur (set/difference walls cut))
+          (assoc plan :objects placed :walls walls :stairs stairways :landings landings
+                 :pass-cuts (set/difference candidates walls)
+                 :walkable (into #{} (filter reached) (keys field))))))))
+
+(defn- link-canyon-roads [initial walls pits]
+  (let [original (concat road-cells canyon-system/decks canyon-system/bridge-approaches)]
+    (loop [objects initial walls walls roads (into #{} (remove initial) original)]
+      (let [linked (flood roads spawn-position)]
+        (if-let [cell (first (sort (remove linked roads)))]
+          (let [route? #(and (not (objects %)) (or (road-cells %) (canyon-system/region? %)))
+                pass? #(and (walls %) (not (pits %))
+                            (not (canyon-system/arch-supports %))
+                            (not-any? canyon-system/lifts (neighbors %)))
+                connection (or (connect-road route? linked cell)
+                               (connect-road #(or (route? %) (pass? %)) linked cell))]
+            (when-not connection
+              (throw (ex-info "Disconnected canyon road" {:cell cell})))
+            (let [cuts (filter objects connection)]
+              (recur (apply dissoc objects cuts) (reduce disj walls cuts) (into roads connection))))
+          {:roads roads :objects objects :walls walls})))))
+
+(defn- add-canyon-system [{:keys [objects] :as world}]
+  (if-not (canyon-system/active? landscape/*seed*)
+    world
+    (let [base (into {} (remove (fn [[cell kind]]
+                                  (and (= :terrain-blocked kind) (canyon-system/region? cell)
+                                       (not (and (canyon/pits cell) (canyon/near-bridge? cell))))))
+                     objects)
+          lifts canyon-system/lifts
+          guards (into #{} (comp (mapcat neighbors) (remove lifts))
+                       (filter #(> (lifts %) 6) (set/union (:platform canyon-system/stairway)
+                                                         (set (:steps canyon-system/stairway)))))
+          base (apply dissoc base (concat canyon-system/portal (keys lifts)))
+          field (into {} (map (fn [cell] [cell (canyon-system/height-at cell)]))
+                      (filter canyon-system/region? (landscape/cells)))
+          depths (into {} (for [p (keys field) :let [depth (canyon-system/ravine-depth p)]
+                                :when (and (pos? depth) (not (base p))
+                                           (not (some #{p} (vals zone-anchors))))]
+                            [p depth]))
+          pits (into #{} (remove canyon-system/decks) (keys depths))
+          eligible (into (into (into guards pits) canyon-system/arch-supports)
+                         (filter #(and (not (lifts %)) (not (some #{%} canyon-system/portal))
+                                          (not (base %)) (not (landscape/wet-cells %))
+                                          (not (road-cells %))
+                                          (not (canyon-system/bridge-approaches %))
+                                          (not (canyon/near-bridge? %))
+                                          (canyon-system/candidate-wall? %))) (keys field))
+          baseline (reachable-cells base spawn-position)
+          resources (filter (fn [[cell kind]] (and (#{:tree :stone} kind)
+                                                   (some baseline (neighbors cell)))) base)]
+      (loop [walls eligible]
+        (let [placed (into base (zipmap walls (repeat :terrain-blocked)))
+              reached (reachable-cells placed spawn-position)
+              stranded (set/difference baseline reached walls)
+              inaccessible (keep (fn [[cell _]] (when-not (some reached (neighbors cell)) cell)) resources)
+              cuts (into #{} (comp (mapcat neighbors) (filter walls)) (concat stranded inaccessible))
+              cuts (or (not-empty (set/difference cuts pits)) cuts)]
+          (if (seq cuts)
+            (recur (set/difference walls cuts))
+            (let [{:keys [roads objects walls]} (link-canyon-roads placed walls pits)
+                  reached (reachable-cells objects spawn-position)]
+              (assoc world :objects objects :roads roads
+                         :canyon-region {:field field :walls walls :lifts lifts
+                                                         :portal canyon-system/portal
+                                                         :decks canyon-system/decks
+                                                         :pits (set/intersection pits walls)
+                                                         :depths (select-keys depths (concat walls canyon-system/decks))
+                                                         :stairs [canyon-system/stairway]
+                                                         :walkable (into #{} (filter reached) (keys field))}))))))))
+
+(defn- assemble-world [objects]
+  (let [world (add-southern (add-canyon-objects objects))]
+    (if (mountain-system/regional? landscape/*seed*)
+      (let [region (region-collisions (mountain-region-plan (:objects world)))
+            [arch anchor] mountain-system/arch-site
+            model (get @mountain-system/additions arch)
+            supports (mountain-system/translate anchor (:cells model))
+            portal (mountain-system/translate anchor (:portal model))
+            previous (:objects region)
+            placed (into previous (zipmap supports (repeat :terrain-blocked)))
+            reached (reachable-cells placed spawn-position)
+            arch? (and (every? reached portal)
+                       (not-any? #(or (road-cells %) ((:landings region) %)
+                                      (not (contains? #{nil :terrain-blocked} (previous %)))) supports)
+                       (every? #(or (supports %) (reached %)) (:walkable region))
+                       (every? (fn [[p kind]] (or (not (#{:tree :stone} kind))
+                                                 (some reached (neighbors p)))) previous))
+            region (cond-> region
+                     arch? (-> (assoc :objects placed :arch mountain-system/arch-site)
+                               (update :walls into supports)
+                               (update :walkable set/difference supports)))]
+        (add-canyon-system
+          (assoc world :mountain-region (dissoc region :objects) :objects (:objects region))))
+      (add-mountain-system world))))
+
 (def ^:private baseline-objects (legacy-objects))
-(def ^:dynamic initial-objects (add-canyon-objects baseline-objects))
+(defn protected-construction-cells [objects roads mountain-region canyon-region]
+  (into (set (concat roads mountain/platforms (remove objects canyon/platforms)
+                     (mapcat :steps (:stairs mountain-region))
+                     (mapcat :steps (:stairs canyon-region))
+                     (:portal canyon-region)
+                     (:decks canyon-region)
+                     (for [[x y] house-positions] [x (inc y)])))
+        (filter start-area? (landscape/cells))))
+
+(defn- design-world [world]
+  (if config/settlement-design?
+    (let [{:keys [objects roads mountain-region canyon-region]} world
+          roads (or roads road-cells)
+          reserved (protected-construction-cells objects roads mountain-region canyon-region)]
+      (if-let [settlement (design/plan objects roads reserved reachable-cells neighbors landscape/*seed*)]
+        (assoc world :objects (:objects settlement) :settlement settlement)
+        world))
+    world))
+
+(def ^:private active-world (design-world (assemble-world baseline-objects)))
+(def settlement-placements (get-in active-world [:settlement :placements] {}))
+(def settlement-surfaces (get-in active-world [:settlement :surfaces] {}))
+(def settlement-districts (get-in active-world [:settlement :districts] {}))
+(def settlement-clearing (get-in active-world [:settlement :clearing] #{}))
+(def settlement-moved-resources (get-in active-world [:settlement :moved] {}))
+(when-let [roads (:roads active-world)]
+  (alter-var-root #'road-cells (constantly roads)))
+(def ^:dynamic initial-objects (:objects active-world))
+(def southern-field (:southern active-world))
+(def mountain-region (:mountain-region active-world))
+(def canyon-region (:canyon-region active-world))
+(def mountain-sites (get-in active-world [:mountain-system :sites]))
+(def mountain-system-walls (or (:walls mountain-region) (get-in active-world [:mountain-system :walls] #{})))
+
+(defn surface-lift [cell]
+  (or (get-in canyon-region [:lifts cell])
+      (when ((:walkable mountain-region #{}) cell)
+        (if ((:pass-cuts mountain-region #{}) cell) 0 (mountain-system/surface-lift cell)))
+      0))
+
+(defn generate-objects []
+  (binding [road-cells (add-canyon-roads base-road-cells)]
+    (:objects (design-world (assemble-world (legacy-objects))))))
 
 (defn generate-world [seed]
   (let [{:keys [bridges bridge-cells wet-cells water-blocks shore-masks] :as model}
@@ -317,7 +569,7 @@
               landscape/water-blocks water-blocks landscape/shore-masks shore-masks]
       (binding [base-road-cells (generate-base-roads)]
         (binding [road-cells (add-canyon-roads base-road-cells)]
-          (assoc model :roads road-cells :objects (generate-objects)))))))
+          (merge model {:roads road-cells} (design-world (assemble-world (legacy-objects)))))))))
 
 (defn spawn-cells []
   (sort-by (fn [[x y]] [(+ (abs (- x (first spawn-position))) (abs (- y (second spawn-position)))) y x])
@@ -436,6 +688,23 @@
         canyon/enabled? (as-> result
                             (into (into {} (remove (fn [[p _]] (or (canyon/blocks p) (canyon/platforms p)
                                                                   (canyon/near-bridge? p) (road-cells p)))) result)
-                                  (remove (fn [[p _]] (or (initial-objects p) (road-cells p))) canyon/props)))))))
+                                  (remove (fn [[p _]] (or (initial-objects p) (road-cells p))) canyon/props)))
+        canyon-region (as-> result
+                            (apply dissoc result (concat (:walls canyon-region)
+                                                         (keys (:lifts canyon-region)))))
+        southern/enabled? (as-> result
+                               (into {} (remove (fn [[p _]] (get-in southern-field [p :blocked]))) result))
+        mountain-region (as-> result
+                              (into {} (remove (fn [[p kind]]
+                                                 (and (mountain-system/southwest? p)
+                                                      (or (initial-objects p)
+                                                          (and (#{:mushroom-red :mushroom-green :mushroom-group} kind)
+                                                               (not-any? #(= :tree (initial-objects %))
+                                                                         (for [dx [-1 0 1] dy [-1 0 1]]
+                                                                           (mapv + p [dx dy]))))))))
+                                    result))
+        (seq settlement-clearing)
+        (as-> result (apply dissoc result (concat settlement-clearing
+                                                 (vals settlement-moved-resources))))))))
 
 (def decorations (generate-decorations))

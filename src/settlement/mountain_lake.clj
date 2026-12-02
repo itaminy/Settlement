@@ -5,7 +5,7 @@
             [settlement.massive-mountain :as mountain])
   (:import [java.awt.image BufferedImage]))
 
-(def enabled? (contains? #{nil "6.3.2" "6.4" "6.4.8" "6.5.2" "7.0"} mountain/version))
+(def enabled? (contains? #{nil "6.3.2" "6.4" "6.4.8" "6.5.2" "7.0" "7.1" "7.1.1" "7.1.2" "7.1.3" "7.1.4"} mountain/version))
 ;; Includes the foothill lake and the reach where its outlet leaves the mountain.
 (def bounds [17 62 37 76])
 (def ^:private tile config/tile-size)

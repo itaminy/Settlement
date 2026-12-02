@@ -1,5 +1,7 @@
 (ns settlement.building-ui
-  (:require [settlement.client :as client]
+  (:require [settlement.viewport :as viewport]
+            [settlement.config :as config]
+            [settlement.client :as client]
             [settlement.buildings :as buildings]
             [settlement.bandits :as bandits]
             [settlement.inventory :as inventory]
@@ -81,9 +83,9 @@
     (when (and (<= 0 x) (< x (:width camera)) (<= 0 y) (< y (:height camera)))
       [(quot (+ x left) rendering/tile-size) (quot (+ y top) rendering/tile-size)])))
 
-(defn draw-preview! [graphics camera ox oy kind position status]
+(defn draw-preview! [graphics camera ox oy kind-or-entry position status]
   (let [g (.create graphics)
-        entry {:type :building :kind kind}
+        entry (if (map? kind-or-entry) kind-or-entry {:type :building :kind kind-or-entry})
         {:keys [image x y]} (rendering/building-placement position entry false)
         [left top] (rendering/raster-origin camera)
         color (case status :ok (Color. 85 210 110) :pending (Color. 190 165 80) (Color. 235 80 65))]
@@ -92,10 +94,15 @@
       (.translate g (int (- ox left)) (int (- oy top)))
       (.setRenderingHint g RenderingHints/KEY_INTERPOLATION RenderingHints/VALUE_INTERPOLATION_NEAREST_NEIGHBOR)
       (.setComposite g (AlphaComposite/getInstance AlphaComposite/SRC_OVER (float 0.45)))
-      (.drawImage g image (int x) (int y) nil)
+      (if config/architecture-integrated?
+        (.setComposite g (AlphaComposite/getInstance AlphaComposite/SRC_OVER (float 0.18)))
+        (.drawImage g image (int x) (int y) nil))
       (.setColor g color)
       (doseq [[cx cy] (buildings/cells position entry)]
         (.fillRect g (* cx rendering/tile-size) (* cy rendering/tile-size) rendering/tile-size rendering/tile-size))
+      (when config/architecture-integrated?
+        (.setComposite g (AlphaComposite/getInstance AlphaComposite/SRC_OVER (float 0.72)))
+        (.drawImage g image (int x) (int y) nil))
       (.setComposite g AlphaComposite/SrcOver)
       (doseq [[cx cy] (buildings/cells position entry)]
         (.drawRect g (* cx rendering/tile-size) (* cy rendering/tile-size) (dec rendering/tile-size) (dec rendering/tile-size)))
@@ -108,7 +115,7 @@
   (swap! command-sequences update player-id
          #(merge-with max % (select-keys server-sequences [:attack-seq :repair-seq])))
   (let [state (atom nil) cursor (atom nil) latest-key (atom nil) busy (atom false) closed (atom false)
-        menu (JPopupMenu.)
+        menu (doto (JPopupMenu.) (.setLightWeightPopupEnabled false))
         entries (atom {})
         cursor-cell (fn [snapshot]
                       (when (and @cursor (not (apply minimap/hit? panel @cursor)))
@@ -294,7 +301,8 @@
                                                           (.setEnabled item available?)
                                                           (.setToolTipText item (if available? "Укажите площадку на карте."
                                                                                   "Недостаточно ресурсов."))))
-                                                      (.show menu panel 12 12))]
+                                                      (let [[anchor x y] (viewport/popup-position panel 12 12)]
+                                                        (.show menu anchor x y)))]
              [KeyEvent/VK_ESCAPE false "cancel-building" cancel!]
              [KeyEvent/VK_F true "attack-mode" #(toggle! :attack)]
              [KeyEvent/VK_R true "repair-mode" #(toggle! :repair)]]]
@@ -307,9 +315,15 @@
           (.put (.getActionMap menu) name handler))))
     (.putClientProperty panel :settlement.gui/overlay
       (fn [graphics camera ox oy]
-        (when-let [{:keys [kind position key]} (context)]
+        (when-let [{:keys [kind position key snapshot]} (context)]
           (when position
-            (draw-preview! graphics camera ox oy kind position
+            (draw-preview! graphics camera ox oy
+              (if config/architecture-integrated?
+                {:type :building :kind kind :team (get-in snapshot [:players player-id :team])
+                 :connections (when (= kind :fence)
+                                (rendering/fence-connections (:objects snapshot) position))}
+                kind)
+              position
               (if (= key (:checked-key @state)) (get-in @state [:result :status]) :pending))))))
     (.addMouseMotionListener panel motion) (.addMouseListener panel mouse)
     (.registerComponent (ToolTipManager/sharedInstance) panel)

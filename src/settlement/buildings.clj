@@ -1,8 +1,6 @@
 (ns settlement.buildings
   (:require [settlement.config :as config]
             [settlement.layout :as layout]
-            [settlement.massive-mountain :as mountain]
-            [settlement.desert-canyon :as canyon]
             [settlement.inventory :as inventory]))
 
 (def catalog
@@ -55,11 +53,8 @@
                        (and (building? object) (some #{position} (cells anchor object)))) objects))))
 
 (def protected-cells
-  (into (set (concat layout/road-cells (filter layout/road-cells (vals layout/zone-anchors))
-                     mountain/platforms (remove layout/initial-objects canyon/platforms)
-                     (for [[x y] layout/house-positions] [x (inc y)])))
-        (for [y (range config/world-height) x (range config/world-width)
-              :when (layout/start-area? [x y])] [x y])))
+  (layout/protected-construction-cells layout/initial-objects layout/road-cells
+                                       layout/mountain-region layout/canyon-region))
 
 (defn- reachable
   ([blocked] (reachable blocked layout/spawn-position))

@@ -1,6 +1,6 @@
 (ns settlement.ui-theme
-  (:require [clojure.edn :as edn] [clojure.java.io :as io] [clojure.string :as str])
-  (:import [java.awt Color Cursor Font GraphicsEnvironment Dimension Container RenderingHints]
+  (:require [clojure.edn :as edn] [clojure.java.io :as io] [settlement.viewport :as viewport])
+  (:import [java.awt Color Cursor Font Container RenderingHints]
            [java.awt.image BufferedImage]
            [javax.imageio ImageIO]
            [javax.swing JButton JLabel JPanel BorderFactory SwingConstants ImageIcon]
@@ -14,19 +14,18 @@
 (def muted (Color. 185 171 146))
 (def blue (Color. 103 170 216))
 (def red (Color. 208 106 93))
-(def defaults {:fullscreen false :resolution "1280×720" :scale 100 :fps 60
+(def defaults {:fullscreen false :scale 100 :fps 60
                :animations true :particles true :damage-numbers true :minimap :normal
                :names true})
 (def ^:dynamic *settings-file* ".settlement/ui.edn")
 (def settings (atom defaults))
-(def resolutions ["896×640" "1280×720" "1920×1080" "2560×1440"])
 
 (defn normalize [data]
   (reduce-kv (fn [result key allowed]
                (let [v (get data key)]
                  (if (contains? (set allowed) v) (assoc result key v) result)))
              defaults
-             {:fullscreen [true false] :resolution resolutions :scale [85 100 115 130]
+             {:fullscreen [true false] :scale [85 100 115 130]
               :fps [30 60 120] :animations [true false] :particles [true false]
               :damage-numbers [true false] :minimap [:small :normal :large] :names [true false]}))
 
@@ -107,10 +106,25 @@
     button))
 
 (defn style-window! [frame]
-  (let [device (.getDefaultScreenDevice (GraphicsEnvironment/getLocalGraphicsEnvironment))
-        [w h] (map parse-long (str/split (:resolution @settings) #"×"))
-        screen (.getBounds (.getDefaultConfiguration device))]
+  (let [device (.getDevice (.getGraphicsConfiguration frame))
+        device-bounds (.getBounds (.getGraphicsConfiguration frame))
+        insets (.getScreenInsets (java.awt.Toolkit/getDefaultToolkit) (.getGraphicsConfiguration frame))
+        available (java.awt.Rectangle. (+ (.x device-bounds) (.left insets))
+                                       (+ (.y device-bounds) (.top insets))
+                                       (- (.width device-bounds) (.left insets) (.right insets))
+                                       (- (.height device-bounds) (.top insets) (.bottom insets)))
+        was-fullscreen? (= frame (.getFullScreenWindow device))]
     (if (:fullscreen @settings)
       (.setFullScreenWindow device frame)
-      (do (when (= frame (.getFullScreenWindow device)) (.setFullScreenWindow device nil))
-          (.setSize frame (min w (.width screen)) (min h (.height screen)))))))
+      (do
+        (when was-fullscreen? (.setFullScreenWindow device nil))
+        (when (or (not (.isVisible frame)) was-fullscreen?)
+          (let [border (.getInsets frame)
+                horizontal (+ (.left border) (.right border))
+                vertical (+ (.top border) (.bottom border))
+                scale (min 1.0 (:scale (viewport/fit (- (.width available) horizontal)
+                                                   (- (.height available) vertical))))
+                w (+ horizontal (int (* viewport/width scale)))
+                h (+ vertical (int (* viewport/height scale)))]
+            (.setBounds frame (+ (.x available) (quot (- (.width available) w) 2))
+                              (+ (.y available) (quot (- (.height available) h) 2)) w h)))))))

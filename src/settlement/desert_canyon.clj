@@ -3,7 +3,7 @@
             [clojure.java.io :as io]
             [settlement.massive-mountain :as mountain]))
 
-(def enabled? (contains? #{nil "6.4" "6.4.8" "6.5.2" "7.0"} mountain/version))
+(def enabled? (contains? #{nil "6.4" "6.4.8" "6.5.2" "7.0" "7.1" "7.1.1" "7.1.2" "7.1.3" "7.1.4"} mountain/version))
 (def model (when enabled? (edn/read-string (slurp (io/resource "desert_canyon.edn")))))
 (def trail (:trail model))
 (def routes (into (set trail) cat (:branches model)))

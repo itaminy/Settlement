@@ -178,6 +178,7 @@
       (is (every? reachable (conj (vec mountain/camps) mountain/entrance mountain/summit)))
       (is (not-any? objects mountain/platforms))
       (is (every? buildings/protected-cells mountain/platforms))
-      (is (every? #(= :terrain-blocked (objects %)) (remove landscape/wet-cells mountain/blocks)))
+      (is (every? #(= :terrain-blocked (objects %))
+                  (or (:walls layout/mountain-region) (remove landscape/wet-cells mountain/blocks))))
       (is (every? (fn [[a b]] (and (some #{b} (layout/neighbors a)) (layout/road-link? a b)))
                   (partition 2 1 mountain/trail))))))

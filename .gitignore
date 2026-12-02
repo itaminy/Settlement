@@ -12,5 +12,17 @@ __pycache__/
 .venv/
 *.log
 *.tmp
+*.blend1
 .env
 .env.*
+
+# Local editor and build output
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+target/
+dist/
+*.bak
+*.swp

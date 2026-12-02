@@ -1,6 +1,8 @@
 (ns settlement.rendering
   (:require [clojure.java.io :as io]
+            [clojure.edn :as edn]
             [settlement.config :as config]
+            [settlement.architecture :as architecture]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]
             [settlement.road-art :as road-art]
@@ -9,11 +11,18 @@
             [settlement.massive-mountain :as mountain]
             [settlement.mountain-lake :as lake]
             [settlement.desert-canyon :as canyon]
+            [settlement.canyon-system :as canyon-system]
+            [settlement.biome-polish :as biome-polish]
             [settlement.relief :as relief]
             [settlement.forest :as forest]
+            [settlement.meadows :as meadows]
+            [settlement.wetlands :as wetlands]
             [settlement.water-study :as water-study]
             [settlement.world-props :as world-props]
             [settlement.world-terrain :as world-terrain]
+            [settlement.southern :as southern]
+            [settlement.southern-art :as southern-art]
+            [settlement.mountain-system :as mountain-system]
             [settlement.effects :as effects]
             [settlement.ui-theme :as theme]
             [settlement.buildings :as buildings])
@@ -201,8 +210,12 @@
 
 (defn fence-connections [objects [x y]]
   (reduce + (for [[bit dx dy] [[1 0 -1] [2 1 0] [4 0 1] [8 -1 0]]
-                  :let [object (get objects [(+ x dx) (+ y dy)])]
-                  :when (and (buildings/building? object) (= :fence (:kind object)))] bit)))
+                  :let [cell [(+ x dx) (+ y dy)]
+                        object (get objects cell)]
+                  :when (or (and (buildings/building? object) (= :fence (:kind object)))
+                            (and config/architecture-integrated?
+                                 (= :watchtower (:kind (:building (buildings/target-at objects cell))))))]
+              bit)))
 
 (def sprites (assoc base-sprites :fence fence-image :built-house (:house base-sprites)))
 
@@ -237,6 +250,45 @@
 (def ^:private road-assets
   (into {} (for [kind [:dirt :forest :mountain :sand :stone]]
              [kind (mapv #(load-resource-image (v4-path :roads (str (name kind) "_" %))) (range 16))])))
+
+(def ^:private settlement-surface
+  (memoize
+   (fn [[cx cy] material mask stone-mask]
+     (let [tile (BufferedImage. 64 64 BufferedImage/TYPE_INT_ARGB_PRE)
+           linked? #(pos? (bit-and %1 %2))]
+       (doseq [y (range 64) x (range 64)
+               :let [gx (+ (* cx 64) x) gy (+ (* cy 64) y)
+                     grain (mod (hash [(quot gx 2) (quot gy 2)]) 17)
+                     lateral (Math/sin (* gy 0.14))
+                     vertical (Math/sin (* gx 0.14))
+                     path (min (Math/hypot (- x 32.0) (- y 32.0))
+                               (if (linked? mask (if (< x 32) 8 2))
+                                 (abs (- y 32.0 (* 2.0 vertical))) 64)
+                               (if (linked? mask (if (< y 32) 1 4))
+                                 (abs (- x 32.0 (* 2.0 lateral))) 64))
+                     borders (min (if (linked? stone-mask 8) 64 x)
+                                  (if (linked? stone-mask 2) 64 (- 63 x))
+                                  (if (linked? stone-mask 1) 64 y)
+                                  (if (linked? stone-mask 4) 64 (- 63 y)))
+                     coverage (case material
+                                :stone (max (- borders 4 (* 3.0 (+ lateral vertical))) (- 10 path))
+                                :avenue (max (- borders 12 (* 2.0 (+ lateral vertical))) (- 17 path))
+                                (- 9 path))
+                     alpha (int (min 218 (max 0 (* 36 (+ coverage (/ grain 10.0))))))
+                     row (quot gy 7)
+                     block-x (+ gx (if (odd? row) 4 0))
+                     mortar? (or (zero? (mod gy 7)) (zero? (mod block-x 9)))
+                     tone (+ (- grain 8)
+                             (if (= material :stone)
+                               (+ (if mortar? -13 0) (- (mod (hash [(quot block-x 9) row]) 13) 6))
+                               0))
+                     [r g b] (if (= material :stone) [115 107 85] [103 86 58])]
+               :when (pos? alpha)]
+         (.setRGB tile x y (unchecked-int (bit-or (bit-shift-left alpha 24)
+                                                  (bit-shift-left (+ r tone) 16)
+                                                  (bit-shift-left (+ g tone) 8)
+                                                  (+ b tone)))))
+       tile))))
 
 (defn- sample-tile [terrain position]
   (let [images (or (get terrain-v5 terrain) (terrain-assets terrain))]
@@ -605,6 +657,21 @@
      :width width :height height :foot-y (+ y height)
      :visual-cells (:visual-cells (graphic-specs kind))}))
 
+(defn- architecture-placement
+  [position entry kind width height foot-x foot-y clamp?]
+  (when config/architecture-integrated?
+    (when-let [{:keys [model anchor ^BufferedImage image]}
+               (architecture/visual position entry (* width tile-size) (* height tile-size))]
+      (let [[ax ay] anchor
+            w (.getWidth image)
+            h (.getHeight image)
+            fit (fn [v limit] (if clamp? (max 0 (min v limit)) v))
+            x (fit (- foot-x ax) (- world-pixel-width w))
+            y (fit (- foot-y ay) (- world-pixel-height h))]
+        {:position position :kind kind :architecture-model model :image image :x x :y y
+         :width w :height h :foot-y (+ y ay) :natural? (not= kind :fence)
+         :visual-cells (:visual-cells (graphic-specs kind))}))))
+
 (def ^:private tree-ages
   (when v5/enabled?
     (into {} (for [kind [:tree :tree-tall :tree-small :broadleaf-tree :autumn-tree]
@@ -618,7 +685,11 @@
                          (= landmark kind) [width height]
                          (and (= :house kind) (layout/house-positions position)) [2 1]
                          :else [1 1])]
-    (place-image position kind (if (and composition (= kind landmark))
+    (cond-> (or (when (and (not composition) (#{:house :sawmill :watchtower :mine} kind))
+                  (architecture-placement position {:kind kind} kind width height
+                                          (+ (* x tile-size) (quot (* width tile-size) 2))
+                                          (- (* (+ y height) tile-size) 8) true))
+                (place-image position kind (if (and composition (= kind landmark))
                                   (composition-image composition)
                                   (if-let [variants (prop-variants kind)]
                                   (nth variants (mod (hash position) (count variants)))
@@ -627,10 +698,35 @@
                                     (sprites kind))))
                  (+ (* x tile-size) (quot (* width tile-size) 2))
                  (- (* (+ y height) tile-size) 8)
-                 true)))
+                 true))
+      (and config/forest-integrated? resource-tree?) (assoc :resource-tree? true))))
 
 (defn sprite-placement [position kind]
   (place-sprite position kind false))
+
+(declare contact-shadow)
+
+(defn- settlement-placement [{:keys [model cell size scale wall decorative? gate?]}]
+  (let [[cx cy] cell
+        [span depth] size
+        {:keys [^BufferedImage image anchor]}
+        (cond gate? (architecture/open-gate model)
+              wall (architecture/town-wall wall)
+              :else (architecture/town-building model (* span tile-size) (* depth tile-size) scale))
+        [ax ay] anchor
+        foot-x (+ (* cx tile-size) (quot (* (if gate? 1 span) tile-size) 2))
+        foot-y (- (* (+ cy depth) tile-size) (if (or wall gate?) 29 8))
+        width (.getWidth image)
+        height (.getHeight image)
+        x (- foot-x ax)
+        shadow-width (max 14 (quot width 2))]
+    (cond-> {:position cell :kind :settlement-architecture :architecture-model model
+             :image image :x x :y (- foot-y ay) :foot-y foot-y
+             :width width :height height :building? (not decorative?) :natural? true}
+      (not decorative?) (assoc :ground-shadow? true
+                               :forest-shadow {:image (contact-shadow shadow-width)
+                                               :x (+ x (quot (- width shadow-width) 2))
+                                               :y (- foot-y 15)}))))
 
 (defn- visual-cells-touched [{:keys [x y width height]}]
   (for [cx (range (quot x tile-size) (inc (quot (+ x width -1) tile-size)))
@@ -670,7 +766,11 @@
     relief/main-world-options (assoc :terrain-relief relief/main-world-options)
     forest/world-options (into forest/world-options)
     config/world-v7?
-    (assoc :world-art true :water-study :world :water-revision :world)))
+    (assoc :world-art true :water-study :world :water-revision :world)
+    layout/mountain-region (-> (assoc-in [:terrain-relief :scene] :canyon) (assoc :regional-mountain? true))
+    layout/canyon-region (-> (dissoc :terrain-relief) (assoc :canyon-system? true))
+    config/terrain-polish? (assoc :biome-polish? true)
+    southern/enabled? (assoc :southern-art true)))
 
 (defn building-placement
   ([position entry] (building-placement position entry true))
@@ -682,9 +782,14 @@
                 :built-house (sprites (case (:team entry) :blue :blue-house :red :red-house :built-house))
                 (sprites kind))
         foot-x (+ (* x tile-size) (quot (* width tile-size) 2))
-        foot-y (- (* (+ y height) tile-size) 8)]
-    (assoc (place-image position kind image foot-x foot-y clamp?)
-           :building? (not= kind :fence) :damage-tier (effects/damage-tier entry)))))
+        on-platform? (some #((:platform %) position)
+                           (concat (:stairs layout/mountain-region) (:stairs layout/canyon-region)))
+        foot-y (- (* (+ y height) tile-size) 8 (if on-platform? (layout/surface-lift position) 0))]
+    (assoc (or (architecture-placement position entry kind width height foot-x
+                                       (if (= :fence kind) (- foot-y 24) foot-y) clamp?)
+               (place-image position kind image foot-x foot-y clamp?))
+           :building? (not= kind :fence) :on-platform? (boolean on-platform?)
+           :damage-tier (effects/damage-tier entry)))))
 
 (defn- nearby-ridges [camera]
   (for [[[x y :as p] [_ width height]] v6/ridges
@@ -702,8 +807,163 @@
     (let [[ox oy] (map #(* tile-size %) (:origin mountain/model))]
       (for [{:keys [x y foot-y asset] :as part} (:front mountain/art)
             :let [placement (assoc part :x (+ ox x) :y (+ oy y) :foot-y (+ oy foot-y))]
-            :when (intersects? camera placement)]
+            :when (and (intersects? camera placement)
+                       (or (not layout/mountain-region) (= :mountain-camp (:kind part))))]
         (assoc placement :image (mountain-front-image asset))))))
+
+(def ^:private mountain-system-bounds
+  (delay (edn/read-string
+          (slurp (io/resource "images/mountain_visual_v3_1/bounds.edn")))))
+
+(def ^:private mountain-system-image
+  (memoize (fn [id [left top right bottom]]
+             (let [^BufferedImage source (load-resource-image (str "images/mountain_visual_v3_1/" id ".png"))
+                   w (- right left) h (- bottom top)]
+               (scale-image (.getSubimage source left top w h) (* 2 w) (* 2 h))))))
+
+(defn- mountain-system-front [camera]
+  (when mountain-system/enabled?
+    (for [{:keys [id anchor model walls]} layout/mountain-sites
+          :let [[cx cy] anchor
+                ox (- (+ (* cx tile-size) 32) (* 2 (:anchor-x model)))
+                oy (- (+ (* cy tile-size) 32) (* 2 (:anchor-y model)))
+                depth (* tile-size (inc (reduce max cy (map second walls))))
+                [rock ground] (get @mountain-system-bounds id)]
+          [asset kind foot-y [l t r b :as bounds]] [[id :relief-rock depth rock]
+                                                     [(str id "-ground") :mountain-system-ground -1 ground]]
+          :let [layer {:kind kind :foot-y foot-y :natural? true :local-occlusion? (= kind :relief-rock)
+                       :x (+ ox (* 2 l)) :y (+ oy (* 2 t))
+                       :width (* 2 (- r l)) :height (* 2 (- b t))}]
+          :when (intersects? camera layer)]
+      (assoc layer :image (mountain-system-image asset bounds)))))
+
+(def ^:private mountain-addition-bounds
+  (delay (edn/read-string (slurp (io/resource (str mountain-system/additions-root "bounds.edn"))))))
+
+(def ^:private mountain-addition-image
+  (memoize (fn [id [l t r b]]
+             (let [^BufferedImage image (load-resource-image (str mountain-system/additions-root id ".png"))
+                   w (- r l) h (- b t)]
+               (scale-image (.getSubimage image l t w h) (* 2 w) (* 2 h))))))
+
+(defn mountain-addition-layer [[id [cx cy]]]
+  (let [{:keys [anchor-x anchor-y]} (get @mountain-system/additions id)
+        [l t r b :as bounds] (first (get @mountain-addition-bounds id))]
+    {:kind :relief-rock :natural? true :local-occlusion? true :foot-y 6401
+     :x (- (+ (* cx tile-size) 32) (* 2 (- anchor-x l)))
+     :y (- (+ (* cy tile-size) 32) (* 2 (- anchor-y t)))
+     :width (* 2 (- r l)) :height (* 2 (- b t))
+     :image (mountain-addition-image id bounds)}))
+
+(defn- blend-mountain-addition! [^Graphics2D g site scale opacity]
+  (let [{:keys [image width height x y]} (mountain-addition-layer site)
+        w (max 2 (int (* scale width)))
+        h (max 2 (int (* scale height)))
+        patch (BufferedImage. w h BufferedImage/TYPE_INT_ARGB_PRE)
+        ^Graphics2D paint (.createGraphics patch)
+        [cx cy] (second site)
+        ax (+ (* cx tile-size) 32)
+        ay (+ (* cy tile-size) 32)]
+    (try
+      (.setRenderingHint paint RenderingHints/KEY_INTERPOLATION RenderingHints/VALUE_INTERPOLATION_NEAREST_NEIGHBOR)
+      (.drawImage paint ^BufferedImage image 0 0 w h nil)
+      (.setComposite paint AlphaComposite/DstIn)
+      (.scale paint w h)
+      (.setPaint paint (java.awt.RadialGradientPaint.
+                        (float 0.5) (float 0.43) (float 0.59)
+                        (float-array [0 0.57 1])
+                        (into-array Color [(Color. 0 0 0 (int (* 255 opacity)))
+                                           (Color. 0 0 0 (int (* 165 opacity)))
+                                           (Color. 0 0 0 0)])))
+      (.fillRect paint 0 0 1 1)
+      (finally (.dispose paint)))
+    (.drawImage g patch (int (+ ax (* scale (- x ax)))) (int (+ ay (* scale (- y ay)))) nil)))
+
+(def ^:private regional-mountain-image
+  (delay (let [image (load-resource-image "images/mountain_region_v7_1_1/southwest.png")]
+           (let [target (scale-image image 3328 3328)
+                 ^Graphics2D g (.createGraphics target)]
+             (try
+               (.translate g 64 -3136)
+               (.setComposite g AlphaComposite/SrcAtop)
+               (doseq [[id anchor :as site] mountain-system/polish-sites
+                       :let [model (get @mountain-system/additions id)]
+                       :when (every? layout/mountain-system-walls (mountain-system/translate anchor (:cells model)))]
+                 (blend-mountain-addition! g site 1.0 0.96))
+               (blend-mountain-addition! g ["mountain-terrace" [13 64]] 0.60 0.82)
+               (doseq [{:keys [steps]} (:stairs layout/mountain-region)]
+                 (blend-mountain-addition! g ["integrated-stone-stairway" (peek steps)] 0.53 0.73))
+               (blend-mountain-addition! g ["waterfall-cliff" [32 68]] 0.55 0.81)
+               (.setComposite g AlphaComposite/DstOut)
+               (water-study/draw! g {:x 0 :y 3200 :width 3200 :height 3200} game-scenery)
+               (doseq [[x y :as p] (into (into layout/road-cells mountain/platforms)
+                                        (concat (:pass-cuts layout/mountain-region)
+                                                (for [[x y] mountain-system/valley-clearings
+                                                      dx [0 1] dy [0 1]]
+                                                  [(+ x dx) (+ y dy)])))
+                       :when (mountain-system/southwest? p)
+                       :let [cx (+ (* x tile-size) 32) cy (+ (* y tile-size) 32)]]
+                 (.setPaint g (java.awt.RadialGradientPaint.
+                               (float cx) (float cy) (float 62)
+                               (float-array [0 0.58 1])
+                               (into-array Color [(Color. 0 0 0 255) (Color. 0 0 0 225) (Color. 0 0 0 0)])))
+                 (.fillRect g (- cx 62) (- cy 62) 124 124))
+               (finally (.dispose g)))
+             target))))
+
+(def ^:private regional-valley-image
+  (delay
+    (let [image (scale-image (load-resource-image "images/mountain_region_v7_1_1/valley-floor.png") 3328 3328)]
+      (when config/terrain-polish?
+        (let [^Graphics2D g (.createGraphics image)]
+          (try
+            (.setComposite g AlphaComposite/DstOut)
+            (doseq [x (range 0 3328 8)
+                    :let [start (+ 2770 (* 70 (Math/sin (/ x 160.0)))
+                                         (* 25 (Math/sin (/ x 53.0))))]]
+              (.setPaint g (java.awt.GradientPaint. (float x) (float start) (Color. 0 0 0 0)
+                                                    (float x) (float (+ start 440))
+                                                    (Color. 0 0 0 (if config/release-polish? 210 165))))
+              (.fillRect g x (int start) 8 (- 3328 (int start))))
+            (finally (.dispose g)))))
+      image)))
+
+(defn- draw-regional-valley! [^Graphics2D graphics camera]
+  (when (and layout/mountain-region
+             (intersects? camera {:x 0 :y 3200 :width 3200 :height 3200}))
+    (let [^Graphics2D g (.create graphics)]
+      (try
+        (.clipRect g 0 3200 3200 3200)
+        (.drawImage g ^BufferedImage @regional-valley-image -64 3136 nil)
+        (doseq [[x y] mountain-system/valley-clearings
+                :let [px (* x tile-size) py (* y tile-size)]
+                :when (intersects? camera {:x px :y py :width 128 :height 128})]
+          (.setPaint g (java.awt.RadialGradientPaint.
+                        (float (+ px 59)) (float (+ py 66)) (float 72)
+                        (float-array [0 0.53 1])
+                        (into-array Color [(Color. 139 125 97 124) (Color. 132 122 96 83) (Color. 126 115 87 0)])))
+          (.fillRect g (- px 13) (- py 6) 144 144)
+          (.setColor g (Color. 145 137 115 133))
+          (doseq [[u v] [[13 70] [27 91] [66 23] [89 38] [38 31] [105 81] [97 109] [54 104]]]
+            (.fillRect g (+ px u) (+ py v) 4 3)))
+        (doseq [[x y :as cell] (visible-cells camera 0)
+                :when (and (mountain-system/southwest? cell)
+                           (not (landscape/wet-cells cell)))
+                :let [image (road-image cell)] :when image]
+          (.drawImage g ^BufferedImage image (* x tile-size) (* y tile-size) nil))
+        (finally (.dispose g))))))
+
+(defn- regional-mountain-front [camera]
+  (when layout/mountain-region
+    (let [x (max 0 (long (Math/floor (:x camera))))
+          y (max 3200 (long (Math/floor (:y camera))))
+          right (min 3200 (long (Math/ceil (+ (:x camera) (:width camera)))))
+          bottom (min 6400 (long (Math/ceil (+ (:y camera) (:height camera)))))]
+      (when (and (< x right) (< y bottom))
+        (let [w (- right x) h (- bottom y)]
+          [{:kind :relief-rock :local-occlusion? true :natural? true
+            :x x :y y :width w :height h :foot-y 6400
+            :image (.getSubimage ^BufferedImage @regional-mountain-image (+ x 64) (- y 3136) w h)}])))))
 
 (def ^:private canyon-image
   (memoize #(load-resource-image (str canyon/image-root % ".png"))))
@@ -719,6 +979,65 @@
             :let [placement (assoc part :x (+ ox x) :y (+ oy y) :foot-y (+ oy foot-y))]
             :when (and (not= :canyon-bridge (:kind part)) (intersects? camera placement))]
         (assoc placement :image (canyon-front-image asset width height))))))
+
+(def ^:private canyon-region-bounds
+  (zipmap [:x :y :width :height]
+          (map #(* tile-size %) (concat canyon-system/origin canyon-system/size))))
+
+(def ^:private canyon-region-image
+  (delay
+    (let [source (load-resource-image (if config/terrain-polish?
+                                       "images/biome_v7_1_3/canyon.png"
+                                       "images/canyon_region_v7_1_2/rock.png"))]
+      (when config/release-polish?
+        (let [^Graphics2D g (.createGraphics source)
+              [west north] canyon-system/origin]
+          (try
+            (.setComposite g AlphaComposite/SrcAtop)
+            (doseq [[[x y :as cell] depth] (sort (:depths layout/canyon-region))
+                    :when (not ((:decks layout/canyon-region #{}) cell))
+                    i (range 4)
+                    :let [seed (hash [cell i])
+                          px (+ (* (- x west) 32) 4 (mod seed 23))
+                          py (+ (* (- y north) 32) (int (* depth 11.8)) 5 (mod (quot seed 29) 22))
+                          width (+ 2 (mod seed 5))]]
+              (.setColor g (Color. 47 32 25 70))
+              (.fillPolygon g (int-array [px (+ px 2) (+ px width)])
+                            (int-array [py (- py 2) (inc py)]) 3)
+              (.setColor g (Color. 159 117 78 56))
+              (.drawLine g (+ px 2) (- py 2) (+ px width -1) py))
+            (finally (.dispose g)))))
+      (scale-image source (:width canyon-region-bounds) (:height canyon-region-bounds)))))
+
+(def ^:private canyon-talus
+  (delay
+    (let [^BufferedImage atlas @canyon-region-image
+          rock (scale-image (sprites :sand-boulders) 54 54)
+          w (.getWidth rock) h (.getHeight rock)
+          [left top] canyon-system/origin]
+      (vec (for [[x y :as cell] (sort (cond-> (:walls layout/canyon-region)
+                                      config/terrain-polish?
+                                      (into (filter #(= :terrain-blocked (layout/initial-objects %))
+                                                    [[87 67] [88 67] [88 69]]))))
+                 :let [u (+ (* (- x left) tile-size) 32)
+                       v (+ (* (- y top) tile-size) 32)]
+                 :when (<= (unsigned-bit-shift-right (.getRGB atlas u v) 24) 127)
+                 :let [cx (+ (* x tile-size) 32) cy (+ (* y tile-size) 38)]]
+             {:position cell :kind :sand-boulders :image rock :width w :height h
+              :x (- cx (quot w 2)) :y (- cy (quot h 2)) :foot-y (+ cy (quot h 2))})))))
+
+(defn- canyon-region-front [camera]
+  (when layout/canyon-region
+    (let [{left :x top :y} canyon-region-bounds
+          x (max left (long (Math/floor (:x camera))))
+          y (max top (long (Math/floor (:y camera))))
+          right (min world-pixel-width (long (Math/ceil (+ (:x camera) (:width camera)))))
+          bottom (min world-pixel-height (long (Math/ceil (+ (:y camera) (:height camera)))))]
+      (when (and (< x right) (< y bottom))
+        (let [w (- right x) h (- bottom y)]
+          [{:kind :relief-rock :local-occlusion? true :natural? true
+            :x x :y y :width w :height h :foot-y world-pixel-height
+            :image (.getSubimage ^BufferedImage @canyon-region-image (- x left) (- y top) w h)}])))))
 
 (defn- mountain-prop [position kind]
   (if (and mountain/redesigned? (mountain/props position))
@@ -740,21 +1059,40 @@
      (->> (concat (relief/foregrounds scenery camera)
                   (water-study/foregrounds scenery camera)
                   (remove #(relief/replaces-rock? scenery %)
-                          (concat (mountain-front camera) (canyon-front camera)))
+                          (concat (mountain-front camera)
+                                  (when-not (:canyon-system? scenery) (canyon-front camera))))
+                  (mountain-system-front camera)
+                  (when (:regional-mountain? scenery) (regional-mountain-front camera))
+                  (when (and (:canyon-system? scenery) layout/canyon-region
+                             (intersects? camera canyon-region-bounds))
+                    (concat (filter #(intersects? camera %) @canyon-talus) (canyon-region-front camera)))
+                  (when-let [arch (and (:regional-mountain? scenery) (:arch layout/mountain-region))]
+                    [(mountain-addition-layer arch)])
                   (for [position positions
                 :let [object (get objects position)
+                      planned (when (:world-art scenery) (layout/settlement-placements position))
                       placement (cond
+                                  (and planned (or (not (or (:decorative? planned) (:gate? planned)))
+                                                   (not (occupied position))))
+                                  (settlement-placement planned)
                                   (buildings/building? object)
                                   (building-placement position (if (= :fence (:kind object))
                                                                 (assoc object :connections (fence-connections objects position)) object))
                                   object (when-let [kind (sprite-kind position object)]
                                            (when (sprites kind) (place-sprite position kind (= :tree object))))
-                                  (not (occupied position))
+                                  (and (not (occupied position)) (not (layout/settlement-clearing position)))
                                   (or (when-let [kind (get scenery position)]
                                         (scenery-placement position kind occupied))
+                                      (when (and config/wetlands? (:world-art scenery))
+                                        (wetlands/placement position))
+                                      (when (and config/meadows? (:world-art scenery))
+                                        (meadows/placement position))
                                       (when-let [kind (mountain-prop position (get decorations position))]
                                         (when-not (and v5/enabled? (v5/ground-props kind))
-                                          (sprite-placement position kind)))))]
+                                          (sprite-placement position kind)))
+                                      (when (:biome-polish? scenery)
+                                        (biome-polish/placement position))
+                                      (forest/extra-prop scenery position)))]
                 :when placement] placement))
           (map #(relief/finish-prop scenery %))
           (map #(world-props/decorate scenery objects %))
@@ -792,7 +1130,9 @@
   (delay
     (let [sill (load-resource-image (v41-path "fall_sill"))
           rockbeds (when v5/enabled? (mapv #(load-resource-image (v5/path :cascade %)) (range 4)))
-          flows (mapv #(load-resource-image (v41-path (str "fall_flow_" %))) (range 6))]
+          flows (if config/final-polish?
+                  (mapv #(load-resource-image (str "images/world_v7_2_final/fall-" % ".png")) (range 8))
+                  (mapv #(load-resource-image (v41-path (str "fall_flow_" %))) (range 6)))]
       (mapv (fn [row]
               (let [center (long (Math/floor (landscape/river-center (+ row 0.5))))
                     west (first (remove #(landscape/water-blocks [% row]) (iterate dec center)))
@@ -825,6 +1165,53 @@
       (finally (.dispose g)))
     {:image image :x (+ (* west tile-size) 19) :y (+ (* y tile-size) 7)
      :width width :height (.getHeight image)}))
+
+(def ^:private canyon-deck-images
+  (delay
+    (mapv (fn [{[x y] :at :keys [kind radius] :or {radius 1}}]
+            (let [{:keys [^BufferedImage image width] :as deck}
+                  (flat-bridge (- x radius) (+ x radius) y (#{:stone :natural} kind))
+                  g (.createGraphics image)
+                  stone? (#{:stone :natural} kind)]
+              (try
+                (.setColor g (if stone? (Color. 105 73 45) (Color. 65 41 25)))
+                (doseq [side [5 32]]
+                  (if (= :suspended kind)
+                    (let [x-points (mapv #(quot (* % (dec width)) 16) (range 17))
+                          y-points (mapv #(+ side (int (* 7 (Math/sin (* Math/PI (/ % 16.0)))))) (range 17))]
+                      (.drawPolyline g (int-array x-points) (int-array y-points) 17))
+                    (.fillRect g 0 side width (if (= :natural kind) 6 3))))
+                (doseq [post (range 5 width (case kind :reinforced 22 :suspended 42 38))]
+                  (.fillRect g post 1 (if stone? 7 4) 38))
+                (doseq [anchor [2 (- width 18)]]
+                  (.setColor g (if stone? (Color. 110 78 54) (Color. 72 45 27)))
+                  (.fillRect g anchor 1 16 39)
+                  (.setColor g (if stone? (Color. 177 126 81) (Color. 155 105 59)))
+                  (.fillRect g (+ anchor 2) 1 11 4)
+                  (.fillRect g (+ anchor 2) 34 11 4))
+                (when config/terrain-polish?
+                  (.setColor g (Color. 42 30 23 155))
+                  (.fillRect g 8 31 (- width 16) 7)
+                  (.setColor g (if stone? (Color. 196 154 105) (Color. 171 121 73)))
+                  (doseq [anchor [6 (- width 12)]]
+                    (.fillRect g anchor 0 5 42)
+                    (.drawLine g anchor 36 (+ anchor 8) 26))
+                  (when (= kind :suspended)
+                    (doseq [x (range 18 (- width 16) 12)
+                            :let [sag (int (* 10 (Math/sin (* Math/PI (/ x (double width))))))]]
+                      (.drawLine g x (+ 2 sag) x 27))
+                    (doseq [x (range 4 (dec width))]
+                      (.fillRect g x (+ 2 (int (* 10 (Math/sin (* Math/PI (/ x (double width))))))) 2 2))))
+                (when config/release-polish?
+                  (doseq [x [1 (- width 20)]]
+                    (.setColor g (Color. 44 37 31 116))
+                    (.fillOval g x 30 19 12)
+                    (.setColor g (Color. 143 106 72))
+                    (.fillPolygon g (int-array [x (+ x 11) (+ x 17) (+ x 4)])
+                                  (int-array [25 23 29 35]) 4)))
+                (finally (.dispose g)))
+              (assoc deck :y (+ (* y tile-size) 13))))
+          canyon-system/bridges)))
 
 (def ^:private water-scenery
   (delay
@@ -912,7 +1299,9 @@
   (doseq [{:keys [image x y width height] :as haze} @marsh-haze :when (intersects? camera haze)]
     (.drawImage graphics ^BufferedImage image (+ (int x) (int (* 8 (Math/sin (/ phase 15.0)))))
                     (int y) nil))
-  (water-study/draw-motion! graphics camera scenery phase))
+  (water-study/draw-motion! graphics camera scenery phase)
+  (when (and config/wetlands? (:world-art scenery))
+    (wetlands/draw-ripples! graphics camera phase)))
 
 (def ^:private character-prefixes {:blue "player" :red "bot" :bandits "bandit"})
 (def ^:private directions [:up :down :left :right])
@@ -930,7 +1319,7 @@
   (get character-sprites [team direction frame]))
 
 (defn- bridge-lift [position]
-  (if (landscape/bridge-cells position) (quot tile-size 4) 0))
+  (if (landscape/bridge-cells position) (quot tile-size 4) (layout/surface-lift position)))
 
 (defn- position-sample [[x y :as position]]
   [x y (bridge-lift position)])
@@ -1013,15 +1402,18 @@
            count-players (count occupants)]
        (map-indexed
         (fn [index [id player]]
-          {:id id
+          (let [lift (:bridge-lift player (bridge-lift [x y]))
+                cell [(Math/round (double x)) (Math/round (double y))]
+                elevated? (or ((:landings layout/mountain-region #{}) cell)
+                              (pos? (get-in layout/canyon-region [:lifts cell] 0)))]
+          {:id id :on-stairs? (boolean elevated?)
            :x (+ (* x tile-size) (quot tile-size 2)
                  (int (* 34 (- index (/ (dec count-players) 2.0)))))
-           :y (+ (* y tile-size) 37)
-           :foot-y (- (* (inc y) tile-size)
-                      (:bridge-lift player (bridge-lift [x y])))
+           :y (- (+ (* y tile-size) 37) (if layout/mountain-region lift 0))
+           :foot-y (- (* (inc y) tile-size) lift)
            :team (:team player)
            :hp (:hp player) :max-hp (:max-hp player) :hit? (:hit? player)
-           :label (or (:name player) (str id))})
+           :label (or (:name player) (str id))}))
         occupants)))
    (sort-by key (group-by (fn [[_ player]] [(:x player) (:y player)]) players))))
 
@@ -1075,6 +1467,24 @@
   (let [[x y] (raster-origin camera)]
     (.translate graphics (int (- x)) (int (- y))))
   (.clipRect graphics 0 0 world-pixel-width world-pixel-height))
+
+(defn raster-size [{:keys [width height raster-scale] :or {raster-scale 1}}]
+  [(int (Math/ceil (* width raster-scale)))
+   (int (Math/ceil (* height raster-scale)))])
+
+(defn- raster-transform! [^Graphics2D graphics camera]
+  (let [scale (double (:raster-scale camera 1))]
+    (.scale graphics scale scale))
+  (viewport-transform! graphics camera))
+
+(defn- draw-ground-image! [^Graphics2D graphics {:keys [^BufferedImage ground bounds]}]
+  (let [{:keys [x y raster-scale] :or {raster-scale 1}} bounds]
+    (if (= 1 raster-scale)
+      (.drawImage graphics ground (int x) (int y) nil)
+      (let [transform (java.awt.geom.AffineTransform/getTranslateInstance x y)
+            inverse (/ 1.0 raster-scale)]
+        (.scale transform inverse inverse)
+        (.drawImage graphics ground transform nil)))))
 
 (defn- draw-entrances! [^Graphics2D graphics objects camera]
   (doseq [[x y :as anchor] (visible-cells camera 2)
@@ -1186,7 +1596,7 @@
        image))))
 
 (defn- draw-mountain! [^Graphics2D graphics camera]
-  (when mountain/enabled?
+  (when (and mountain/enabled? (not layout/mountain-region))
     (let [[ox oy] (map #(* tile-size %) (:origin mountain/model))]
       (doseq [[layer chunks] (if mountain/redesigned?
                                [[:base (:base mountain/art)] [:tread (:tread mountain/art)]]
@@ -1218,9 +1628,17 @@
   (let [[ox oy] (map #(* tile-size %) (:origin canyon/model))]
     (doseq [{:keys [x y width height kind asset]} (:front @canyon/art)
             :let [placement {:x (+ ox x) :y (+ oy y) :width width :height height}]
-            :when (and (= :canyon-bridge kind) (intersects? camera placement))]
+            :when (and (= :canyon-bridge kind) (intersects? camera placement)
+                       (not (and config/terrain-polish? layout/canyon-region
+                                 (< (:y placement) (* 72 tile-size)))))]
       (.drawImage graphics ^BufferedImage (canyon-image (name asset))
-                  (int (:x placement)) (int (:y placement)) (int width) (int height) nil))))
+                  (int (:x placement)) (int (:y placement)) (int width) (int height) nil)))
+  (when config/terrain-polish?
+    (doseq [x [86 87 88] :let [y 68 px (* x tile-size) py (* y tile-size)]
+            :when (and layout/canyon-region
+                       (intersects? camera {:x px :y py :width tile-size :height tile-size}))
+            :let [^BufferedImage road (road-image [x y])] :when road]
+      (.drawImage graphics road (int px) (int py) nil))))
 
 (defn- draw-canyon! [^Graphics2D graphics camera]
   (when canyon/enabled?
@@ -1254,7 +1672,7 @@
     (doseq [[x y :as p] shore-cells :when (lake/repaint-ground? p)
             :let [px (* x tile-size) py (* y tile-size)]]
       (.drawImage graphics ^BufferedImage (lake-ground-tile p) px py nil)
-      (when-let [road (when-not (mountain/route-cells p) (road-image p))]
+      (when-let [road (when (or layout/mountain-region (not (mountain/route-cells p))) (road-image p))]
         (.drawImage graphics ^BufferedImage road px py nil)))
     (draw-mountain! graphics camera)
     (draw-canyon! graphics camera)
@@ -1271,9 +1689,21 @@
   (delay (and v6/enabled? (some? (io/resource (terrain-chunk-path :ground 0 0))))))
 
 (defn- draw-ground! [graphics objects camera]
-  (if (and @baked-ground? (= layout/initial-objects objects))
-    (draw-chunks! graphics camera :ground #(draw-ground-layers! %1 objects %2))
-    (draw-ground-layers! graphics objects camera)))
+  (if layout/mountain-region
+    (let [span (* terrain-chunk-cells tile-size)]
+      (doseq [cy (range (quot (:y camera) span) (inc (quot (+ (:y camera) (:height camera) -1) span)))
+              cx (range (quot (:x camera) span) (inc (quot (+ (:x camera) (:width camera) -1) span)))
+              :let [x (* cx span) y (* cy span)
+                    ^Graphics2D g (.create graphics)]]
+        (try
+          (.clipRect g x y span span)
+          (if-let [image (when (or (>= cx 5) (< cy 5)) (terrain-chunk :ground cx cy))]
+            (.drawImage g ^BufferedImage image x y nil)
+            (draw-ground-layers! g objects {:x x :y y :width span :height span}))
+          (finally (.dispose g)))))
+    (if (and @baked-ground? (= layout/initial-objects objects))
+      (draw-chunks! graphics camera :ground #(draw-ground-layers! %1 objects %2))
+      (draw-ground-layers! graphics objects camera))))
 
 (def ^:private study-bank
   (memoize
@@ -1303,13 +1733,114 @@
          (.setRGB patch (+ u du) (+ v dv) (unchecked-int (bit-or (bit-shift-left alpha 24) rgb))))
        patch))))
 
+(def ^:private canyon-sand
+  (memoize
+    (fn [[x y :as cell]]
+      (let [^BufferedImage sand (detailed-ground cell)
+            bridges (filter (fn [[bx by]] (and (<= (abs (- x bx)) 3) (<= (abs (- y by)) 3)
+                                               (or (not config/terrain-polish?) (>= by 72))))
+                            canyon/bridges)
+            oases (filter (fn [[ox oy]] (and (<= (abs (- x ox)) 8) (<= (abs (- y oy)) 7)))
+                          landscape/oasis-sites)
+            edge? (or (< x 56) (< y 59))]
+        (if (and (empty? bridges) (empty? oases) (not edge?))
+          sand
+          (let [image (BufferedImage. tile-size tile-size BufferedImage/TYPE_INT_ARGB)]
+            (doseq [v (range tile-size) u (range tile-size)
+                    :let [px (+ x (/ u 64.0)) py (+ y (/ v 64.0))
+                          bridge (reduce min 1.0
+                                         (map (fn [[bx by]] (/ (- (Math/hypot (- px bx 0.5) (- py by 0.5)) 0.68) 1.38))
+                                              bridges))
+                          oasis (reduce min 1.0
+                                        (map (fn [[ox oy]]
+                                               (/ (- (Math/hypot (/ (- px ox 0.5) 6.1)
+                                                                 (/ (- py oy 0.5) 5.0)) 0.96) 0.35))
+                                             oases))
+                          edge (if edge?
+                                 (min 1.0
+                                      (/ (+ (- px 54) (* 0.13 (Math/sin (* 2.7 py)))) 1.65)
+                                      (/ (+ (- py 57) (* 0.16 (Math/sin (* 1.8 px)))) 1.8))
+                                 1.0)
+                          t (max 0.0 (min bridge oasis edge))
+                          alpha (int (* 255 t t (- 3 (* 2 t))))]]
+              (.setRGB image u v (unchecked-int
+                                   (bit-or (bit-shift-left alpha 24) (bit-and 0xffffff (.getRGB sand u v))))))
+            image))))))
+
+(def ^:dynamic *ground-shadow-layers* nil)
+
+(defn- shadow-bounds [camera]
+  (-> camera (update :x - 256) (update :y - 128)
+      (update :width + 512) (update :height + 256)))
+
+(def ^:private feathered-bank
+  (memoize
+   (fn [[x y :as p] bounds bridge-bank?]
+     (let [^BufferedImage source (if bridge-bank? (detailed-ground p) (study-bank p bounds))
+           covered @water-study/world-restore-cells
+           west? (not (covered [(dec x) y])) east? (not (covered [(inc x) y]))
+           north? (not (covered [x (dec y)])) south? (not (covered [x (inc y)]))
+           ^ints pixels (.getRGB source 0 0 64 64 nil 0 64)
+           result (BufferedImage. 64 64 BufferedImage/TYPE_INT_ARGB_PRE)]
+       (dotimes [v 64]
+         (dotimes [u 64]
+           (let [distance (min (if west? u 64) (if east? (- 63 u) 64)
+                               (if north? v 64) (if south? (- 63 v) 64))
+                 spread (+ 17.0 (* 5.0 (Math/sin (+ (* (+ (* x 64) u) 0.09)
+                                                    (* (+ (* y 64) v) 0.14)))))
+                 t (max 0.0 (min 1.0 (/ distance spread)))
+                 i (+ u (* v 64))
+                 original (bit-and 255 (unsigned-bit-shift-right (aget pixels i) 24))
+                 alpha (int (* original t t (- 3 (* 2 t))))]
+             (aset-int pixels i (unchecked-int (bit-or (bit-shift-left alpha 24)
+                                                       (bit-and 0xFFFFFF (aget pixels i))))))))
+       (.setRGB result 0 0 64 64 pixels 0 64)
+       result))))
+
 (defn- draw-view-ground! [graphics objects camera scenery]
   (draw-ground! graphics objects camera)
+  (draw-regional-valley! graphics camera)
   (world-terrain/draw! graphics camera scenery)
+  (when (:canyon-system? scenery)
+    (doseq [[x y :as cell] (visible-cells camera 0)
+            :when (and (canyon-system/region? cell) (not (landscape/wet-cells cell)))]
+      (.drawImage ^Graphics2D graphics ^BufferedImage (canyon-sand cell)
+                  (int (* x tile-size)) (int (* y tile-size)) nil))
+    (draw-canyon-bridges! graphics camera))
+  (when (and config/meadows? (:world-art scenery))
+    (meadows/draw! graphics camera))
   (forest/draw-ground! graphics camera scenery)
+  (when (and config/meadows? (:world-art scenery) (< (:y camera) 3072))
+    (doseq [[x y :as p] (visible-cells camera 0)
+            :when (and (or (meadows/road-finish? p)
+                           (and config/final-polish? (< y 48)
+                                (not (landscape/wet-cells p)) (not (landscape/bridge-cells p))
+                                (#{:plains :deciduous :conifer} (landscape/biome p))))
+                       (or (layout/road-cells p) (some layout/road-cells (layout/neighbors p))))
+            :let [^BufferedImage image (if config/final-polish?
+                                         (road-art/final-image p)
+                                         (road-art/meadow-image p))]
+            :when image]
+      (.drawImage ^Graphics2D graphics image (* x tile-size) (* y tile-size) nil)))
+  (when (seq layout/settlement-surfaces)
+    (doseq [[x y :as p] (visible-cells camera 0)
+            :let [material (layout/settlement-surfaces p)]
+            :when (and material (not (objects p)))
+            :let [sides [[x (dec y)] [(inc x) y] [x (inc y)] [(dec x) y]]
+                  mask (reduce + (keep-indexed (fn [i side]
+                                               (when (or (layout/settlement-surfaces side)
+                                                         (layout/road-cells side))
+                                                 (bit-shift-left 1 i)))
+                                             sides))
+                  stone-mask (reduce + (keep-indexed #(when (= material (layout/settlement-surfaces %2))
+                                                        (bit-shift-left 1 %1))
+                                                      sides))]]
+      (.drawImage ^Graphics2D graphics ^BufferedImage (settlement-surface p material mask stone-mask)
+                  (* x tile-size) (* y tile-size) nil)))
   (when (and (contains? (relief/draw! graphics camera scenery) :canyon) canyon/enabled?)
     (when-not (relief/draw-decks! graphics camera scenery)
       (draw-canyon-bridges! graphics camera)))
+  (southern-art/draw! graphics camera scenery)
   (world-props/draw-stairs! graphics camera scenery)
   (when (water-study/options scenery)
     (let [study (water-study/scene scenery)
@@ -1319,9 +1850,12 @@
               :when (intersects? camera {:x px :y py :width tile-size :height tile-size})]
         (let [bridge-bank? (or (contains? bridge-banks p)
                                (and (= :river (water-study/options scenery)) (= y 36)))]
-          (.drawImage graphics ^BufferedImage (if bridge-bank?
-                                              (detailed-ground p)
-                                              (study-bank p (when (water-study/natural? scenery) (:bounds study))))
+          (.drawImage graphics ^BufferedImage (cond
+                                              (and config/final-polish? (water-study/global? scenery)
+                                                   (< y 56) (not (landscape/wet-cells p)))
+                                              (feathered-bank p (:bounds study) bridge-bank?)
+                                              bridge-bank? (detailed-ground p)
+                                              :else (study-bank p (when (water-study/natural? scenery) (:bounds study))))
                       px py nil))
         (when-let [road (road-image p)]
           (.drawImage graphics ^BufferedImage road px py nil)))
@@ -1331,13 +1865,16 @@
                 :when (intersects? camera fall)]
           (.drawImage graphics ^BufferedImage (or rockbed image)
                       (int x) (int y) (int width) (int height) nil)))))
+  (when (:biome-polish? scenery)
+    (biome-polish/draw-ground! graphics (visible-cells camera 0)))
   (world-terrain/draw-water-plants! graphics camera scenery)
+  (when (and config/wetlands? (:world-art scenery))
+    (wetlands/draw! graphics camera))
   (when (= :world (:forest-study scenery))
     (let [^Graphics2D g graphics
-          ;; A stem can be just beyond an exposed strip while its shadow spans it.
-          view (-> camera (update :x - 256) (update :y - 128)
-                   (update :width + 512) (update :height + 256))]
-      (doseq [{:keys [ground-shadow? forest-shadow]} (scene-sprites objects view scenery)
+          view (shadow-bounds camera)]
+      (doseq [{:keys [ground-shadow? forest-shadow]}
+              (or *ground-shadow-layers* (scene-sprites objects view scenery))
               :when ground-shadow?]
         (.drawImage g ^BufferedImage (:image forest-shadow)
                     (int (:x forest-shadow)) (int (:y forest-shadow)) nil)))))
@@ -1431,16 +1968,100 @@
 (def ^:private relief-actor-samples
   (vec (for [dx [-12 0 12] dy [-22 -11 0 11 19]] [dx dy])))
 
-(defn- draw-layer! [^Graphics2D graphics {:keys [^BufferedImage image x y width height kind foot-y building? damage-tier natural? forest-tree?]
+(def ^:private relief-occlusion-mask
+  (delay
+    (let [image (BufferedImage. 208 208 BufferedImage/TYPE_INT_ARGB_PRE)
+          g (.createGraphics image)]
+      (try
+        (.setPaint g (java.awt.RadialGradientPaint.
+                      (float 104) (float 104) (float 104)
+                      (float-array [0 0.30 0.68 1])
+                      (into-array Color [(Color. 0 0 0 255) (Color. 0 0 0 220)
+                                         (Color. 0 0 0 85) (Color. 0 0 0 0)])))
+        (.fillRect g 0 0 208 208)
+        (finally (.dispose g)))
+      image)))
+
+(defn- draw-local-occlusion! [^Graphics2D graphics ^BufferedImage image
+                              {:keys [x y width height foot-y]} characters]
+  (let [radius 104
+        actors (for [{cx :x cy :y depth :foot-y} characters
+                     :let [cy (+ cy 14)
+                           strength (min 0.78 (* 0.78 (/ (- foot-y depth) 24.0)))]
+                     :when (and (pos? strength)
+                                (< (- x radius) cx (+ x width radius))
+                                (< (- y radius) cy (+ y height radius)))]
+                 [cx cy strength])]
+    (if-not (seq actors)
+      (.drawImage graphics image (int x) (int y) nil)
+      (let [left (max x (long (Math/floor (- (apply min (map first actors)) radius))))
+            top (max y (long (Math/floor (- (apply min (map second actors)) radius))))
+            right (min (+ x width) (long (Math/ceil (+ (apply max (map first actors)) radius))))
+            bottom (min (+ y height) (long (Math/ceil (+ (apply max (map second actors)) radius))))
+            patch (BufferedImage. (- right left) (- bottom top) BufferedImage/TYPE_INT_ARGB_PRE)
+            ^Graphics2D g (.createGraphics patch)]
+        (try
+          (.drawImage g image (int (- x left)) (int (- y top)) nil)
+          (.setComposite g AlphaComposite/DstOut)
+          (doseq [[cx cy strength] actors]
+            (if config/final-polish?
+              (do
+                (.setComposite g (AlphaComposite/getInstance AlphaComposite/DST_OUT (float strength)))
+                (.drawImage g ^BufferedImage @relief-occlusion-mask
+                            (int (Math/round (double (- cx left radius))))
+                            (int (Math/round (double (- cy top radius)))) nil))
+              (do
+                (.setPaint g (java.awt.RadialGradientPaint.
+                          (float (- cx left)) (float (- cy top)) (float radius)
+                          (float-array [0 0.30 0.68 1])
+                          (into-array Color [(Color. 0 0 0 (int (* 255 strength)))
+                                             (Color. 0 0 0 (int (* 220 strength)))
+                                             (Color. 0 0 0 (int (* 85 strength)))
+                                             (Color. 0 0 0 0)])))
+                (.fillRect g (int (- cx left radius)) (int (- cy top radius)) (* 2 radius) (* 2 radius)))))
+          (finally (.dispose g)))
+        (doseq [[l t r b] [[x y (+ x width) top]
+                           [x bottom (+ x width) (+ y height)]
+                           [x top left bottom]
+                           [right top (+ x width) bottom]]
+                :when (and (< l r) (< t b))]
+          (.drawImage graphics image (int l) (int t) (int r) (int b)
+                      (int (- l x)) (int (- t y)) (int (- r x)) (int (- b y)) nil))
+        (.drawImage graphics patch (int left) (int top) nil)))))
+
+(defn- canopy-opacity [^BufferedImage image x y width height foot-y characters]
+  (reduce (fn [opacity {px :x py :y feet :foot-y}]
+            (let [ix (- px x) iy (- py y)
+                  extent (min (+ ix 14) (+ (- width ix) 14)
+                              (+ iy 16) (+ (- height iy) 16)
+                              (- foot-y feet))]
+              (if (pos? extent)
+                (let [overlap (count
+                               (for [dx [-12 -6 0 6 12] dy [-14 -7 0 7 14]
+                                     :let [sx (int (+ ix dx)) sy (int (+ iy dy))]
+                                     :when (and (<= 0 sx (dec width)) (<= 0 sy (dec height))
+                                                (not (zero? (unsigned-bit-shift-right (.getRGB image sx sy) 24))))]
+                                 1))
+                      strength (* (min 1.0 (/ extent 12.0)) (min 1.0 (/ overlap 10.0)))]
+                  (min opacity (- 1.0 (* 0.67 strength))))
+                opacity)))
+          1.0 characters))
+
+(defn- draw-layer! [^Graphics2D graphics {:keys [^BufferedImage image x y width height kind foot-y building? damage-tier natural? forest-tree? forest-v2-variant]
                                           :as layer} characters phase]
   (let [cut (int (* height 0.74))
-        image (if (#{:light :heavy :critical} damage-tier) (damaged-sprite image damage-tier) image)
+        ^BufferedImage image (if (#{:light :heavy :critical} damage-tier) (damaged-sprite image damage-tier) image)
         wind (if (and (pos? phase) (wind-kinds kind))
                (int (Math/round (* 2.0 (Math/sin (+ (* phase 0.32) (* x 0.031)))))) 0)
         ridge? (or (and v5/enabled? (ridge-kinds kind))
                    (#{:mountain-face :mountain-camp :canyon-face :canyon-camp :relief-rock} kind))
         fade-height (if (or building? (= kind :house) ridge? forest-tree?) height cut)
-        faded? (and (or (canopy-kinds kind) building? (= kind :house) ridge?)
+        partial (when (and config/forest-integrated? (some? forest-v2-variant))
+                  (canopy-opacity image x y width height foot-y characters))
+        faded? (if partial
+                 (< partial 1.0)
+                 (and (not (:local-occlusion? layer))
+                    (or (canopy-kinds kind) building? (= kind :house) ridge?)
                     (some (fn [{px :x py :y feet :foot-y}]
                             (when (<= feet foot-y)
                               (if natural?
@@ -1453,19 +2074,21 @@
                                 (and (< x px (+ x width)) (< y py (+ y fade-height))
                                      (pos? (unsigned-bit-shift-right
                                             (.getRGB image (int (- px x)) (int (- py y))) 24))))))
-                          characters))]
-    (if faded?
+                          characters)))]
+    (cond
+      (:local-occlusion? layer) (draw-local-occlusion! graphics image layer characters)
+      faded?
       (let [original (.getComposite graphics)]
         (try
           (.setComposite graphics (AlphaComposite/getInstance AlphaComposite/SRC_OVER
-                                                             (float (cond forest-tree? 0.33 ridge? 0.55 :else 0.40))))
+                                                             (float (or partial (cond forest-tree? 0.33 ridge? 0.55 :else 0.40)))))
           (.drawImage graphics image (int (+ x wind)) (int y) (int (+ x width wind)) (int (+ y fade-height))
-                      0 0 width fade-height nil)
+                      0 0 (int width) (int fade-height) nil)
           (finally (.setComposite graphics original)))
         (when (< fade-height height)
           (.drawImage graphics image (int x) (int (+ y fade-height)) (int (+ x width)) (int (+ y height))
-                      0 fade-height width height nil)))
-      (cond
+                      0 (int fade-height) (int width) (int height) nil)))
+      :else (cond
         (zero? wind)
         (.drawImage graphics image (int x) (int y) nil)
         (:ground-shadow? layer)
@@ -1473,9 +2096,9 @@
                     (int (- x 2)) (int y) nil)
         :else
         (do (.drawImage graphics image (int (+ x wind)) (int y) (int (+ x width wind)) (int (+ y cut))
-                        0 0 width cut nil)
+                        0 0 (int width) cut nil)
             (.drawImage graphics image (int x) (int (+ y cut)) (int (+ x width)) (int (+ y height))
-                        0 cut width height nil))))
+                        0 cut (int width) (int height) nil))))
     (when (and (pos? phase) (ambient-kinds kind))
       (ambient! graphics layer phase))))
 
@@ -1490,9 +2113,50 @@
          (finally (.dispose g)))
        image))))
 
+(defn- draw-regional-stairs! [^Graphics2D graphics camera stairs]
+  (doseq [{:keys [steps]} stairs
+          [x y :as cell] [(first steps) (peek steps)]
+          :let [cx (+ (* x tile-size) 32)
+                cy (- (* (inc y) tile-size) (layout/surface-lift cell))]
+          :when (intersects? camera {:x (- cx 42) :y (- cy 26) :width 84 :height 52})]
+    (.setColor graphics (Color. 104 97 79 160))
+    (.fillPolygon graphics
+                  (int-array [(- cx 32) (- cx 21) (+ cx 24) (+ cx 36) (+ cx 16) (- cx 23)])
+                  (int-array [(- cy 8) (- cy 21) (- cy 14) (+ cy 8) (+ cy 21) (+ cy 16)]) 6)
+    (doseq [[dx dy] [[-24 1] [-17 8] [15 11] [24 -4] [10 -13] [-10 -16]]]
+      (.setColor graphics (Color. 134 126 108))
+      (.fillRect graphics (+ cx dx) (+ cy dy) 5 3)))
+  (doseq [{:keys [steps]} stairs
+          [[x y :as from] [_ end-y :as to]] (partition 2 1 steps)
+          :let [left (+ (* x tile-size) 11)
+                start (- (* (inc y) tile-size) (layout/surface-lift from))
+                end (- (* (inc end-y) tile-size) (layout/surface-lift to))
+                north (min start end)
+                span (abs (- start end))]
+          :when (intersects? camera {:x left :y north :width 42 :height (+ span 5)})
+          i (range 4)
+          :let [top (+ north (quot (* i span) 4))
+                h (max 3 (- (quot (* (inc i) span) 4) (quot (* i span) 4)))]]
+    (.setColor graphics (Color. 52 51 49 176))
+    (when config/terrain-polish?
+      (.fillPolygon graphics
+                    (int-array [(- left 9) (- left 4) (+ left 46) (+ left 50) (+ left 40) (- left 4)])
+                    (int-array [(+ top h) top (- top 2) (+ top h) (+ top h 5) (+ top h 3)]) 6))
+    (.fillPolygon graphics
+                  (int-array [(- left 4) (- left 1) (+ left 42) (+ left 45) (+ left 39) left])
+                  (int-array [(+ top h) top (- top 1) (+ top h 2) (+ top h 4) (+ top h 3)]) 6)
+    (.setColor graphics (if (even? (+ y i)) (Color. 144 137 120) (Color. 127 123 109)))
+    (.fillRect graphics (+ left (mod (+ y i) 3)) top (- 42 (mod (+ 2 y i) 4)) h)
+    (.setColor graphics (Color. 170 161 140))
+    (.fillRect graphics left top 42 2)
+    (.setColor graphics (Color. 92 88 81))
+    (.fillRect graphics (+ left 2) (+ top h -2) 38 2)
+    (.fillRect graphics (+ left 9 (mod (+ (* 7 i) y) 25)) (+ top 2) 1 (max 1 (- h 3)))))
+
 (defn- draw-layers! [^Graphics2D graphics players camera poses sprites phase]
   (.setFont graphics (Font. "Arial" Font/BOLD 14))
-  (let [characters (vec (player-markers players))]
+  (let [characters (vec (player-markers players))
+        ground-actors (vec (remove :on-stairs? characters))]
     (doseq [{:keys [kind x width foot-y building? forest-shadow ground-shadow?]} sprites
             :when (and (not ground-shadow?) (or (canopy-kinds kind) building? (ridge-kinds kind)))]
       (if forest-shadow
@@ -1501,8 +2165,8 @@
         (let [w (max 14 (quot width 2))]
           (.drawImage graphics ^BufferedImage (contact-shadow w)
                       (+ x (quot (- width w) 2)) (- foot-y 15) nil))))
-    (loop [scenery (seq sprites)
-           actors (seq (sort-by (juxt :foot-y :x) characters))]
+    (loop [scenery (seq (remove :on-platform? sprites))
+           actors (seq (sort-by (juxt :foot-y :x) ground-actors))]
       (let [sprite (first scenery)
             actor (first actors)]
         (cond
@@ -1511,8 +2175,23 @@
               (recur scenery (next actors)))
 
           sprite
-          (do (draw-layer! graphics sprite characters phase)
-              (recur (next scenery) actors)))))))
+          (do (if (#{:meadow-decor :wetland-plant} (:kind sprite))
+                (.drawImage graphics ^BufferedImage (:image sprite) (int (:x sprite)) (int (:y sprite)) nil)
+                (draw-layer! graphics sprite ground-actors phase))
+              (recur (next scenery) actors)))))
+    (when (or layout/mountain-region layout/canyon-region)
+      (draw-regional-stairs! graphics camera (:stairs layout/mountain-region))
+      (draw-regional-stairs! graphics camera (:stairs layout/canyon-region))
+      (when layout/canyon-region
+        (doseq [{:keys [^BufferedImage image x y] :as deck} @canyon-deck-images
+                :when (intersects? camera deck)]
+          (.drawImage graphics image (int x) (int y) nil)))
+      (doseq [sprite (filter :on-platform? sprites)]
+        (draw-layer! graphics sprite [] phase))
+      (doseq [actor (sort-by (juxt :foot-y :x) (filter :on-stairs? characters))]
+        (.drawImage graphics ^BufferedImage (contact-shadow 32)
+                    (int (- (:x actor) 16)) (int (- (:foot-y actor) 5)) nil)
+        (draw-player! graphics camera poses actor)))))
 
 (defn- covers? [{left :x top :y w :width h :height} {:keys [x y width height]}]
   (and (<= left x) (<= top y)
@@ -1539,8 +2218,7 @@
 (defn- prepare-ground! [^Graphics2D graphics bounds objects previous scenery]
   (if-let [overlap (when previous (intersection bounds (:bounds previous)))]
     (do
-      (.drawImage graphics ^BufferedImage (:ground previous)
-                  (int (get-in previous [:bounds :x])) (int (get-in previous [:bounds :y])) nil)
+      (draw-ground-image! graphics previous)
       (doseq [{:keys [x y width height] :as strip} (exposed-strips bounds overlap)]
         (let [g ^Graphics2D (.create graphics)]
           (try
@@ -1550,29 +2228,50 @@
     (draw-view-ground! graphics objects bounds scenery)))
 
 (defn prepare-viewport [previous objects camera scenery]
-  (let [same-objects? (and previous (= objects (:objects previous)))
+  (let [scale (:raster-scale camera 1)
+        previous (when (= scale (get-in previous [:bounds :raster-scale] 1)) previous)
+        same-objects? (and previous (= objects (:objects previous)))
         same-ground? (and (= (relief/options scenery) (relief/options (:scenery previous)))
                           (= (forest/options scenery) (forest/options (:scenery previous)))
                           (= (water-study/options scenery) (water-study/options (:scenery previous)))
                           (= (water-study/revision scenery) (water-study/revision (:scenery previous)))
-                          (= (:world-art scenery) (:world-art (:scenery previous))))]
+                          (= (:canyon-system? scenery) (:canyon-system? (:scenery previous)))
+                          (= (:biome-polish? scenery) (:biome-polish? (:scenery previous)))
+                          (= (:world-art scenery) (:world-art (:scenery previous)))
+                          (= (:southern-art scenery) (:southern-art (:scenery previous))))]
     (if (and same-objects? (= scenery (:scenery previous)) (covers? (:bounds previous) camera))
       previous
       (let [{:keys [x y width height]} camera
-            pad (* (if (>= width 1920)
+            pad (* (if (and config/final-polish? (:world-art scenery) (>= width 1280))
+                     (if (>= width 1920) 10 7)
+                     (if (and config/forest-integrated? (:world-art scenery) (>= width 1920)
+                            (or (< y 2304)
+                                (and config/wetlands? (<= 2560 x 4480) (<= 2304 y 3584))))
+                     9
+                     (if (>= width 1920)
                      (if (:world-art scenery) 6 4)
-                     (if (:world-art scenery) 3 2))
+                     (if (:world-art scenery) 3 2))))
                    tile-size)
-            left (max 0 (- (long (Math/floor x)) pad))
-            top (max 0 (- (long (Math/floor y)) pad))
+            ;; Align cache origins so overlapping areas copy on the same raster grid.
+            alignment (if (ratio? scale) (long (denominator scale)) 1)
+            align (fn [coordinate]
+                    (* alignment (quot (max 0 (- (long (Math/floor coordinate)) pad)) alignment)))
+            left (align x)
+            top (align y)
             right (min world-pixel-width (+ (long (Math/ceil (+ x width))) pad))
             bottom (min world-pixel-height (+ (long (Math/ceil (+ y height))) pad))
-            bounds {:x left :y top :width (- right left) :height (- bottom top)}
-            image (BufferedImage. (:width bounds) (:height bounds) BufferedImage/TYPE_INT_RGB)
+            bounds (cond-> {:x left :y top :width (- right left) :height (- bottom top)}
+                     (not= 1 scale) (assoc :raster-scale scale))
+            [raster-w raster-h] (raster-size bounds)
+            image (BufferedImage. raster-w raster-h BufferedImage/TYPE_INT_RGB)
             graphics (.createGraphics image)]
         (try
-          (viewport-transform! graphics bounds)
-          (prepare-ground! graphics bounds objects (when (and same-objects? same-ground?) previous) scenery)
+          (raster-transform! graphics bounds)
+          (binding [*ground-shadow-layers* (when (and config/final-polish? previous
+                                                       (= :world (:forest-study scenery)))
+                                              (filterv :ground-shadow?
+                                                       (scene-sprites objects (shadow-bounds bounds) scenery)))]
+            (prepare-ground! graphics bounds objects (when (and same-objects? same-ground?) previous) scenery))
           (finally (.dispose graphics)))
         {:bounds bounds :ground image :layers (vec (scene-sprites objects bounds scenery))
          :objects objects :scenery scenery
@@ -1580,15 +2279,15 @@
 
 (defn render-viewport
   ([previous players camera poses prepared] (render-viewport previous players camera poses prepared 0))
-  ([^BufferedImage previous players camera poses {:keys [bounds ground layers ripples scenery]} phase]
-  (let [{:keys [width height]} camera
+  ([^BufferedImage previous players camera poses {:keys [layers ripples scenery] :as prepared} phase]
+  (let [[width height] (raster-size camera)
         target (if (and previous (= width (.getWidth previous)) (= height (.getHeight previous)))
                  previous
                  (BufferedImage. width height BufferedImage/TYPE_INT_RGB))
         graphics (.createGraphics target)]
     (try
-      (viewport-transform! graphics camera)
-      (.drawImage graphics ^BufferedImage ground (int (:x bounds)) (int (:y bounds)) nil)
+      (raster-transform! graphics camera)
+      (draw-ground-image! graphics prepared)
       (draw-water-motion! graphics camera phase ripples scenery)
       (draw-layers! graphics players camera poses (filter #(intersects? camera %) layers) phase)
       (finally (.dispose graphics)))

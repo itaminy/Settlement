@@ -17,7 +17,7 @@
 (defn- art-region? [revision] (#{:art :materials :shapes :walls :finish :integrated} revision))
 
 (def main-world-options
-  (when (contains? #{nil "6.4.8" "6.5.2" "7.0"} (System/getProperty "settlement.world.version"))
+  (when (contains? #{nil "6.4.8" "6.5.2" "7.0" "7.1" "7.1.1" "7.1.2" "7.1.3" "7.1.4"} config/world-version)
     {:scene :world :view :lit :revision :integrated}))
 
 (defn- full-region? [revision] (or (= :natural revision) (art-region? revision)))

@@ -16,6 +16,7 @@
             [settlement.road-art :as road-art]
             [settlement.world :as world]
             [settlement.config :as config]
+            [settlement.viewport :as viewport]
             [settlement.layout :as layout]
             [settlement.landscape :as landscape]
             [settlement.test-support :as support])
@@ -198,8 +199,9 @@
         scenery (assoc rendering/game-scenery :world-art true)
         house {:type :building :kind :house :hp 40 :max-hp 200}
         layer (fn [options objects]
-                (first (filter #(and (:building? %) (= position (:position %)))
-                               (rendering/scene-sprites objects camera options))))
+                (with-redefs [config/architecture-integrated? false]
+                  (first (filter #(and (:building? %) (= position (:position %)))
+                                 (rendering/scene-sprites objects camera options)))))
         blue {position (assoc house :team :blue)}
         red {position (assoc house :team :red)}
         previous (layer (dissoc scenery :world-art) blue)
@@ -390,14 +392,15 @@
     (is (world/free-cell? state [12 10]))))
 
 (deftest large-graphics-keep-their-full-image-at-map-corners-test
-  (doseq [kind [:tree-tall :house :large-boulder :tree-small]
+  (with-redefs [config/architecture-integrated? false]
+   (doseq [kind [:tree-tall :house :large-boulder :tree-small]
           x [0 (dec config/world-width)] y [0 (dec config/world-height)]]
     (let [{:keys [image width height foot-y] left :x top :y}
           (rendering/sprite-placement [x y] kind)]
       (is (identical? image (rendering/sprites kind)))
       (is (<= 0 left (+ left width) rendering/world-pixel-width))
       (is (<= 0 top foot-y rendering/world-pixel-height))
-      (is (= foot-y (+ top height))))))
+      (is (= foot-y (+ top height)))))))
 
 (deftest map-panel-caches-scenery-separately-from-world-test
   (javax.swing.SwingUtilities/invokeAndWait
@@ -449,7 +452,8 @@
                      0)]
       (is (= (+ (count (filter #(rendering/sprites (rendering/sprite-kind (key %) (val %))) objects))
                 (- (count (remove (comp v5/ground-props val) rendering/decorations)) replaced)
-                (count (:front mountain/art))
+                (count (cond->> (:front mountain/art)
+                         layout/mountain-region (filter #(= :mountain-camp (:kind %)))))
                 (count (remove (comp #{:canyon-bridge} :kind) (:front @canyon/art))))
              (count layers))))
     (is (every? #(not (contains? objects %)) (keys rendering/decorations)))
@@ -462,7 +466,8 @@
       (let [g (.createGraphics image)]
         (try (.setColor g color) (.fillRect g 0 0 64 128)
              (finally (.dispose g)))))
-    (with-redefs [rendering/decorations {}
+    (with-redefs [config/architecture-integrated? false
+                  rendering/decorations {}
                   rendering/sprites {:house red :stone blue :stone-alt blue}]
       (let [image (rendering/render-scene {} {[4 4] :house [4 5] :stone} (rendering/camera nil 600 600))]
         (is (= (.getRGB Color/BLUE) (.getRGB image 280 280)))))))
@@ -486,7 +491,8 @@
       (.setColor graphics Color/RED)
       (.fillRect graphics 0 0 128 160)
       (finally (.dispose graphics)))
-    (with-redefs [rendering/sprites {:house house}
+    (with-redefs [config/architecture-integrated? false
+                  rendering/sprites {:house house}
                   rendering/decorations {}]
       (let [behind (rendering/render-scene {1 {:x 5 :y 4}} objects camera)
             in-front (rendering/render-scene {1 {:x 5 :y 5}} objects camera)
@@ -689,7 +695,8 @@
          (finally (.dispose graphics)))))))
 
 (deftest map-panel-and-disappearing-object-test
-  (javax.swing.SwingUtilities/invokeAndWait
+  (with-redefs [viewport/raster-scale 1]
+   (javax.swing.SwingUtilities/invokeAndWait
    (fn []
      (let [panel (gui/create-map-panel 0 0 1)
            players {1 {:x 5 :y 5}}
@@ -712,7 +719,7 @@
            (is (not (Arrays/equals ^ints before
                                    ^ints (pixels (.getClientProperty panel :settlement.gui/scene))))))
          (is (= {[5 5] :house} objects))
-         (finally (.dispose graphics)))))))
+         (finally (.dispose graphics))))))))
 
 (deftest terrain-and-stable-variants-test
   (is (every? #(apply rendering/road? %) layout/road-cells))
@@ -750,7 +757,7 @@
       (is (<= 0 (:y camera) (- rendering/world-pixel-height (:height camera)))))))
 
 (deftest viewport-culling-and-sprite-overhang-test
-  (with-redefs [rendering/decorations {}]
+  (with-redefs [config/architecture-integrated? false rendering/decorations {}]
     (let [camera {:x 640 :y 640 :width 256 :height 256}
           objects {[11 11] :stone [11 14] :tree [11 15] :tree
                    [9 11] :house [8 11] :house [40 40] :tree}
@@ -842,10 +849,26 @@
              (.paint panel graphics)
              (is (= (rendering/camera (players 2) width height)
                     (.getClientProperty panel :settlement.gui/camera)))
-             (is (= [width height]
+             (is (= (rendering/raster-size {:width width :height height :raster-scale viewport/raster-scale})
                     (let [image (.getClientProperty panel :settlement.gui/scene)]
                       [(.getWidth image) (.getHeight image)])))
              (finally (.dispose graphics)))))))))
+
+(deftest reduced-raster-preserves-world-coverage-and-separates-cache
+  (let [camera (rendering/camera {:x 25 :y 25} viewport/width viewport/height)
+        reduced (assoc camera :raster-scale viewport/raster-scale)
+        objects layout/initial-objects
+        full (rendering/prepare-viewport nil objects camera nil)
+        low (rendering/prepare-viewport full objects reduced nil)
+        frame (rendering/render-viewport nil {} reduced {} low)]
+    (is (= (rendering/visible-cells camera 0) (rendering/visible-cells reduced 0)))
+    (is (not (identical? full low)))
+    (is (identical? low (rendering/prepare-viewport low objects reduced nil)))
+    (is (= [viewport/raster-width viewport/raster-height]
+           [(.getWidth frame) (.getHeight frame)]))
+    (is (= (rendering/raster-size (:bounds low))
+           [(.getWidth (:ground low)) (.getHeight (:ground low))]))
+    (is (= frame (rendering/render-viewport frame {} reduced {} low)))))
 
 (deftest grass-variants-and-reproducibility-test
   (is (= #{:short :tall :clump} (set (keys rendering/grass-sprites))))

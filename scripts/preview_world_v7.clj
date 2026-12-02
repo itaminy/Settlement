@@ -11,7 +11,7 @@
         '[javax.imageio ImageIO]
         '[javax.swing JFrame JLabel JProgressBar SwingUtilities])
 
-(def output (io/file "docs/previews/world_v7_0"))
+(def ^:dynamic *output* (io/file "docs/previews/world_v7_0"))
 
 (def views
   [["01-deciduous-forest" [13 37] [13 38]]
@@ -101,15 +101,15 @@
           graphics (.createGraphics image)]
       (try
         (.printAll panel graphics)
-        (ImageIO/write image "png" (io/file output (str name ".png")))
+        (ImageIO/write image "png" (io/file *output* (str name ".png")))
         (finally
           (.dispose graphics)
           (.setVisible window false))))))
 
-(defn overview! []
+(defn overview! [name [left top right bottom]]
   ;; Use the same prepared layers and compositor as Swing, then scale in one
   ;; pass. Tiling bounds the working set and preserves a full-width camera.
-  (let [w render/world-pixel-width h render/world-pixel-height
+  (let [w (- right left) h (- bottom top)
         summary (BufferedImage. (quot w 4) (quot h 4) BufferedImage/TYPE_INT_RGB)
         graphics (.createGraphics summary)
         scenery render/game-scenery
@@ -120,28 +120,34 @@
       (doseq [y (range 0 h edge) x (range 0 w edge)
               :let [width (min edge (- w x))
                     height (min edge (- h y))
-                    camera {:x x :y y :width width :height height}
+                    camera {:x (+ left x) :y (+ top y) :width width :height height}
                     prepared (render/prepare-viewport nil layout/initial-objects camera scenery)
                     image (render/render-viewport nil {} camera {} prepared 0)]]
         (.drawImage graphics image (quot x 4) (quot y 4) (quot width 4) (quot height 4) nil))
       (finally (.dispose graphics)))
-    (ImageIO/write summary "png" (io/file output "map-overview.png"))))
+    (ImageIO/write summary "png" (io/file *output* (str name ".png")))))
 
-(let [selected (set *command-line-args*)]
-  (assert (:world-art render/game-scenery) "Launch the V7.0 candidate to capture final previews")
-  (.mkdirs output)
+(defn capture-scenes! [title scenes selected]
+  (.mkdirs *output*)
   (let [window (volatile! nil)]
     (try
-      (doseq [[name [x y] :as view] views
+      (doseq [[name [x y] :as view] scenes
               :when (or (empty? selected) (selected name))]
         (let [state (scene-state view)
               prepared (render/prepare-viewport nil (:objects state)
                          (render/camera {:x x :y y} 1440 900) render/game-scenery)]
           (SwingUtilities/invokeAndWait
-           #(do (when-not @window
-                  (vreset! window (doto (JFrame. "Settlement | World V7.0") (.setUndecorated true))))
-                (capture! @window view state prepared)))))
+           (bound-fn []
+             (when-not @window
+               (vreset! window (doto (JFrame. title) (.setUndecorated true))))
+             (capture! @window view state prepared)))))
       (finally
-        (when @window (SwingUtilities/invokeAndWait #(.dispose ^JFrame @window))))))
-  (when (or (empty? selected) (selected "map-overview")) (overview!)))
-(shutdown-agents)
+        (when @window (SwingUtilities/invokeAndWait #(.dispose ^JFrame @window)))))))
+
+(when-not (= ["--library"] (vec *command-line-args*))
+  (let [selected (set *command-line-args*)]
+    (assert (:world-art render/game-scenery) "Launch World V7.0 to capture previews")
+    (capture-scenes! "Settlement | World V7.0" views selected)
+    (when (or (empty? selected) (selected "map-overview"))
+      (overview! "map-overview" [0 0 render/world-pixel-width render/world-pixel-height])))
+  (shutdown-agents))

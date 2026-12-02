@@ -73,7 +73,7 @@
     (keyword (str (name kind) "-" (mod (hash position) (variants kind))))))
 
 (defn decorate [scenery objects {:keys [kind image width height] :as placement}]
-  (if (and (:world-art scenery) image)
+  (if (and (:world-art scenery) image (not (:architecture-model placement)))
     (if (= kind :fence)
       (assoc placement :image (fence-detail image))
       (if-let [asset (material-asset objects placement)]

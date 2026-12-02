@@ -1,6 +1,7 @@
-(ns settlement.visual-v6)
+(ns settlement.visual-v6
+  (:require [settlement.config :as config]))
 
-(def enabled? (not (#{"4.1" "5"} (System/getProperty "settlement.world.version"))))
+(def enabled? (not (#{"4.1" "5"} config/world-version)))
 
 (def ridges
   {[5 61] [:massif 14 2 "west-cordillera"]

@@ -3,6 +3,8 @@
   (:require [clojure.java.io :as io]
             [settlement.config :as config]
             [settlement.desert-canyon :as canyon]
+            [settlement.forest-overhaul :as overhaul]
+            [settlement.forest-library :as library]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]
             [settlement.massive-mountain :as mountain]
@@ -17,12 +19,13 @@
       (and (<= ox x) (< x (+ ox w)) (<= oy y) (< y (+ oy h))))))
 
 (defn- protected? [p]
-  (or (in-region? p mountain/model)
+  (or (layout/settlement-clearing p)
+      (in-region? p mountain/model)
       (in-region? p canyon/model)
       (and lake/enabled? (lake/affected-cell? p))
       (landscape/wet-cells p)
       (landscape/bridge-cells p)
-      (layout/house-positions p)))
+      (and (not config/settlement-design?) (layout/house-positions p))))
 
 (def ^:private site-map
   (delay
@@ -58,7 +61,13 @@
                       counts (frequencies (keep site cells))
                       road? (some layout/road-cells cells)
                       reserve? (some #(and (config/in-bounds? %) (protected? %)) cells)
-                      strength (cond reserve? 0.0 road? 0.22 :else 1.0)]]
+                      strength (cond reserve? 0.0
+                                     road? (cond
+                                             (and config/meadows? (< y 48)) 0.96
+                                             (and config/forest-integrated? (< y 49)) 0.87
+                                             (and config/forest-overhaul? (< y 49)) 0.67
+                                             :else 0.22)
+                                     :else 1.0)]]
             [[x y] [(* strength 0.25 (get counts :leaf 0))
                     (* strength 0.25 (get counts :pine 0))]]))))
 
@@ -91,20 +100,64 @@
 (defn- woodland-edge? [[x y :as position]]
   (and (config/in-bounds? position)
        (not (protected? position))
-       (not (layout/road-cells position))
+       (or (not (layout/road-cells position))
+           (and config/final-polish? (< y 48)))
        (some site (for [dy [-1 0 1] dx [-1 0 1]] [(+ x dx) (+ y dy)]))))
+
+(def ^:private soil-corner
+  (memoize
+   (fn [x y]
+     (let [p [x y]
+           stand (site p)
+           family (if (and config/meadows? (< y 48) stand (not (layout/clearing? p))
+                           (not (some landscape/wet-cells (layout/neighbors p))))
+                    (if (= :pine stand) [0 2 6 11 12 13] [1 4 5 6 10 14])
+                    (overhaul/texture-family p stand))
+           trail? (some layout/road-cells (layout/neighbors p))]
+       (if trail?
+         (nth [8 16 17] (mod (hash [x y config/world-seed]) 3))
+         (nth family (mod (hash [p config/world-seed]) (count family))))))))
+
+(defn- soil-colors [x y]
+  (mapv (fn [[u v]] (nth @(if config/forest-integrated? library/v2-soil-pixels overhaul/soil-pixels)
+                        (soil-corner u v)))
+        [[x y] [(inc x) y] [x (inc y)] [(inc x) (inc y)]]))
+
+(def ^:private shade-corner
+  (memoize
+   (fn [x y]
+     (let [around (for [dx [-1 0 1] dy [-1 0 1]] [(+ x dx) (+ y dy)])
+           trees (count (filter #(= :tree (layout/initial-objects %)) around))]
+       (if (layout/clearing? [x y]) 0.0 (min 0.15 (* 0.022 trees)))))))
+
+(defn- woodland-color [^ints nw ^ints ne ^ints sw ^ints se i s t]
+  (let [a (aget nw i) b (aget ne i) c (aget sw i) d (aget se i)
+        s (double s) t (double t)
+        upper (bit-or (mix-channel a b 16 s) (mix-channel a b 8 s) (mix-channel a b 0 s))
+        lower (bit-or (mix-channel c d 16 s) (mix-channel c d 8 s) (mix-channel c d 0 s))]
+    (bit-or (mix-channel upper lower 16 t) (mix-channel upper lower 8 t)
+            (mix-channel upper lower 0 t))))
 
 (defn- paint-cell! [^ints pixels stride offset x y blend-clearings?]
   (let [[a e] (@corners [x y]) [b f] (@corners [(inc x) y])
         [c g] (@corners [x (inc y)]) [d h] (@corners [(inc x) (inc y)])
         ^ints leaf (material :leaf) ^ints pine (material :pine)
+        [nw-soil ne-soil sw-soil se-soil] (when (and config/forest-overhaul? (< y 49))
+                                          (soil-colors x y))
+        [nw-shade ne-shade sw-shade se-shade] (if (and nw-soil config/forest-integrated? (< y 48))
+                                             [(shade-corner x y) (shade-corner (inc x) y)
+                                              (shade-corner x (inc y)) (shade-corner (inc x) (inc y))]
+                                             [0.0 0.0 0.0 0.0])
         ox (* x sample-size) oy (* y sample-size)
+        new-verge? (and config/meadows? (< y 48)
+                        (or config/final-polish?
+                            (not (some landscape/wet-cells (layout/neighbors [x y])))))
         edge? (if blend-clearings?
-                (fn [p] (or (protected? p) (layout/road-cells p)))
+                (fn [p] (or (protected? p) (and (not new-verge?) (layout/road-cells p))))
                 (complement site))
         west? (edge? [(dec x) y]) east? (edge? [(inc x) y])
         north? (edge? [x (dec y)]) south? (edge? [x (inc y)])
-        road-scale (if (layout/road-cells [x y]) 0.0
+        road-scale (if (layout/road-cells [x y]) (if new-verge? 0.82 0.0)
                        (if (and (not blend-clearings?) (layout/clearing? [x y])) 0.55 1.0))
         [nw ne sw se] (if blend-clearings?
                         [(clearing-weight x y) (clearing-weight (inc x) y)
@@ -118,6 +171,8 @@
             q (+ (double f) (* t (- (double h) (double f))))
             wl (+ (double nw) (* t (- (double sw) (double nw))))
             wr (+ (double ne) (* t (- (double se) (double ne))))
+            sl (+ (double nw-shade) (* t (- (double sw-shade) (double nw-shade))))
+            sr (+ (double ne-shade) (* t (- (double se-shade) (double ne-shade))))
             feather-y (min 1.0 (if north? (* 3.0 t) 1.0)
                            (if south? (* 3.0 (- 1.0 t)) 1.0))
             row (+ (long offset) (* v (long stride)))
@@ -140,13 +195,28 @@
               (let [i (+ texture-row (mirror (+ ox u)))
                     leaf-rgb (aget leaf i)
                     pine-rgb (aget pine i)
-                    mix (/ needles total)]
+                    mix (/ needles total)
+                    rgb (bit-or (mix-channel leaf-rgb pine-rgb 16 mix)
+                                (mix-channel leaf-rgb pine-rgb 8 mix)
+                                (mix-channel leaf-rgb pine-rgb 0 mix))
+                    updated (when nw-soil
+                              (woodland-color nw-soil ne-soil sw-soil se-soil
+                                              (+ (* 96 (mod (+ oy v) 96)) (mod (+ ox u) 96)) s t))
+                    strength (if (= y 48) (* 0.76 (- 1 t)) 0.76)
+                    soil-rgb (if updated
+                               (bit-or (mix-channel rgb updated 16 strength)
+                                       (mix-channel rgb updated 8 strength)
+                                       (mix-channel rgb updated 0 strength))
+                               rgb)
+                    shade (+ sl (* s (- sr sl)))]
                 (aset-int pixels (+ row u)
                           (unchecked-int
                            (bit-or (bit-shift-left alpha 24)
-                                   (mix-channel leaf-rgb pine-rgb 16 mix)
-                                   (mix-channel leaf-rgb pine-rgb 8 mix)
-                                   (mix-channel leaf-rgb pine-rgb 0 mix))))))))))))
+                                   (if (pos? shade)
+                                     (bit-or (mix-channel soil-rgb 0x182117 16 shade)
+                                             (mix-channel soil-rgb 0x182117 8 shade)
+                                             (mix-channel soil-rgb 0x182117 0 shade))
+                                     soil-rgb))))))))))))
 
 (def ^:private ground-chunk
   (memoize

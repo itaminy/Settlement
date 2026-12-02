@@ -60,6 +60,14 @@
   (cond
     (landscape/bridge-cells cell) 0xe5bc83
     (landscape/wet-cells cell) 0x397fb0
+    ((:decks layout/canyon-region #{}) cell) 0xe8bc83
+    ((:pits layout/canyon-region #{}) cell) 0x5d3329
+    ((:walls layout/canyon-region #{}) cell) 0xa15a39
+    (contains? (:lifts layout/canyon-region) cell) 0xf0cb8f
+    (and (contains? (:field layout/canyon-region) cell) (not (canyon/near-bridge? cell)))
+    (if (canyon/routes cell) 0xe6ae72 0xc39455)
+    (layout/mountain-system-walls cell)
+    (if (> (get-in layout/mountain-region [:field cell :snow] 0) 0.5) 0xadaeb1 0x5f5c61)
     (canyon/bridges cell) 0xf4c388
     (canyon/routes cell) 0xe6ae72
     (canyon/pits cell) 0x693d38
@@ -71,6 +79,11 @@
     (layout/road-cells cell) (case (layout/road-material cell)
                                :stone 0xb6a889 :sand 0x997343 :forest 0xa9885b
                                :mountain 0xb1a092 0xa67b53)
+    (get-in layout/southern-field [cell :blocked])
+    (if (= :mountain (get-in layout/southern-field [cell :kind])) 0x666666 0x985a40)
+    (= :mountain (get-in layout/southern-field [cell :kind]))
+    (if (> (get-in layout/southern-field [cell :height]) 60) 0xbac0bf 0x8c9182)
+    (= :canyon (get-in layout/southern-field [cell :kind])) 0xb38558
     :else (biome-colors (landscape/biome cell))))
 
 (def landscape-image

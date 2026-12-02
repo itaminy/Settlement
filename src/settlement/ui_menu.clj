@@ -46,8 +46,7 @@
   (let [current @theme/settings
         panel (card "Настройки")
         rows (column)
-        choices [[:resolution "Размер окна" theme/resolutions]
-                 [:scale "Масштаб интерфейса, %" [85 100 115 130]]
+        choices [[:scale "Масштаб интерфейса, %" [85 100 115 130]]
                  [:fps "Ограничение FPS" [30 60 120]]
                  [:minimap "Размер мини-карты" ["Малая" "Обычная" "Большая"]]]
         switches [[:fullscreen "Полноэкранный режим"] [:animations "Декоративные анимации"]

@@ -9,6 +9,7 @@
             [settlement.effects :as effects]
             [settlement.ui-menu :as menu]
             [settlement.ui-theme :as theme]
+            [settlement.viewport :as viewport]
             [settlement.bandits :as bandits]
             [settlement.movement-ui :as movement-ui]
             [settlement.inventory-ui :as inventory-ui]
@@ -16,7 +17,7 @@
             [settlement.building-ui :as building-ui])
   (:import [javax.swing JFrame JDialog JPanel JLabel SwingUtilities
             AbstractAction KeyStroke Timer JOptionPane JProgressBar JButton SwingConstants BorderFactory]
-           [java.awt Color Dimension BorderLayout FlowLayout Font GraphicsEnvironment GridLayout
+           [java.awt Color Dimension BorderLayout FlowLayout Font Graphics2D GridLayout
             GridBagLayout GridBagConstraints]
            [java.awt.event ActionListener KeyEvent WindowAdapter]))
 
@@ -61,7 +62,7 @@
            (removeNotify []
              (.stop animation-timer)
              (proxy-super removeNotify))
-           (paintComponent [graphics]
+           (paintComponent [^Graphics2D graphics]
              (proxy-super paintComponent graphics)
              (when-let [state (.getClientProperty this ::state)]
                (let [now (animation-time)
@@ -71,6 +72,7 @@
                      player (or (get players local-id) (get-in state [:players local-id])
                                 {:x player-x :y player-y})
                      camera (rendering/camera player (.getWidth this) (.getHeight this))
+                     raster-camera (assoc camera :raster-scale viewport/raster-scale)
                      character-poses (rendering/character-poses motion now)
                      scenery (.getClientProperty this ::scenery)
                      animate? (and (.isShowing this) (:animations @theme/settings) (effects/enabled? this))
@@ -78,14 +80,14 @@
                      key [players (:objects state) camera character-poses scenery water-phase (:names @theme/settings)]
                      cached (.getClientProperty this ::render-cache)
                      deferred? (and (.isShowing this) (:image cached)
-                                    (= [(:width camera) (:height camera)]
+                                    (= (rendering/raster-size raster-camera)
                                        [(.getWidth (:image cached)) (.getHeight (:image cached))])
                                     (< (- now (:at cached)) (.getDelay animation-timer))
                                     (not= key (:key cached)))
                      image (if (or deferred? (= key (:key cached)))
                              (:image cached)
-                             (let [prepared (rendering/prepare-viewport (:prepared cached) (:objects state) camera scenery)
-                                   image (rendering/render-viewport (:image cached) players camera character-poses prepared water-phase)]
+                             (let [prepared (rendering/prepare-viewport (:prepared cached) (:objects state) raster-camera scenery)
+                                   image (rendering/render-viewport (:image cached) players raster-camera character-poses prepared water-phase)]
                                (.putClientProperty this ::render-cache {:key key :image image :prepared prepared :at now})
                                image))
                      painted-camera (if deferred? (get-in cached [:key 2]) camera)
@@ -99,7 +101,8 @@
                  (.putClientProperty this ::scene image)
                  (let [ox (quot (- (.getWidth this) (:width camera)) 2)
                        oy (quot (- (.getHeight this) (:height camera)) 2)]
-                   (.drawImage graphics image ox oy nil)
+                   (.drawImage graphics ^java.awt.image.BufferedImage image
+                               (int ox) (int oy) (int (:width camera)) (int (:height camera)) nil)
                    (rendering/draw-building-impacts! graphics
                      (get-in (.getClientProperty this ::render-cache) [:prepared :layers])
                      (effects/events this) painted-camera ox oy now)
@@ -122,7 +125,7 @@
              (.repaint panel)))))
      (.putClientProperty panel ::player-id player-id)
      (.setBackground panel (Color. 40 55 35))
-     (.setPreferredSize panel (Dimension. config/viewport-width config/viewport-height))
+     (.setPreferredSize panel (Dimension. viewport/width viewport/height))
      (update-map panel {} {})
      panel)))
 
@@ -483,7 +486,7 @@
                            :set-gameplay! set-gameplay!)
         build-label (doto (JLabel. building-ui/controls-text) (.setForeground (Color. 240 230 193))
                           (.setPreferredSize (Dimension. 600 40)))
-        {:keys [panel footer]} (create-game-content map-panel resource-ui progress build-label)
+        {:keys [panel]} (create-game-content map-panel resource-ui progress build-label)
         builder (building-ui/install! map-panel connection player-id build-label
                   #(apply-world! map-panel resource-ui % player-id)
                   #(cancel-local-gather! map-panel)
@@ -514,7 +517,7 @@
     (.addMouseWheelListener pause-layer (reify java.awt.event.MouseWheelListener
                                         (mouseWheelMoved [_ event] (.consume event))))
     (.add pause-layer pause)
-    (.setGlassPane frame pause-layer)
+    (.setVisible pause-layer false)
     (.remove (.getInputMap map-panel JPanel/WHEN_IN_FOCUSED_WINDOW)
              (KeyStroke/getKeyStroke KeyEvent/VK_ESCAPE 0))
     (let [root (.getRootPane frame)]
@@ -562,21 +565,11 @@
           (.dispose inventory-window)
           (client/close-connection connection)
           (@exit-callback))))
-    (.setContentPane frame panel)
+    (.setContentPane frame (viewport/host panel pause-layer))
     (.pack frame)
-    (.setMinimumSize frame
-      (let [insets (.getInsets frame)
-            size (.getPreferredSize (:panel resource-ui))]
-        (Dimension. (+ (max 400 (.width size)) (.left insets) (.right insets))
-                    (+ (.height size) (.top insets) (.bottom insets)
-                       (.height (.getPreferredSize footer))
-                       (.height (.getPreferredSize progress)) (* 2 config/tile-size)))))
-    (let [bounds (.getMaximumWindowBounds (GraphicsEnvironment/getLocalGraphicsEnvironment))]
-      (.setSize frame (min (.getWidth frame) (.width bounds))
-                      (min (.getHeight frame) (.height bounds))))
-    (.setLocationRelativeTo frame nil)
-    (.setVisible frame true)
+    (.setMinimumSize frame (Dimension. 400 260))
     (theme/style-window! frame)
+    (.setVisible frame true)
     (.requestFocusInWindow map-panel)
     (apply-world! map-panel resource-ui (:world response) player-id)
     {:frame frame :panel panel :map-panel map-panel :resource-ui resource-ui
@@ -649,14 +642,13 @@
                    (show-card! (:panel (menu/connection-card name host port submit! home!)))))]
          (.setLayout background (GridBagLayout.))
          (update-map background {} layout/initial-objects)
-         (.setContentPane frame background)
+         (.setContentPane frame (viewport/host background))
          (.setDefaultCloseOperation frame JFrame/DISPOSE_ON_CLOSE)
-         (.setMinimumSize frame (Dimension. 620 470))
+         (.setMinimumSize frame (Dimension. 400 260))
          (home!)
          (.pack frame)
-         (.setLocationRelativeTo frame nil)
-         (.setVisible frame true)
-         (theme/style-window! frame)))))
+         (theme/style-window! frame)
+         (.setVisible frame true)))))
   nil)
 
 (defn -main [& [id name]]

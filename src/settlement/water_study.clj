@@ -70,6 +70,14 @@
          (finally (.dispose g)))
        target))))
 
+(def ^:private world-chunk-assets
+  (delay (into {} (for [{:keys [x y asset]} (:chunks (atlas-for-world))]
+                    [[(quot x 640) (quot y 640)] asset]))))
+
+(defn world-art-image [cx cy]
+  (when-let [asset (@world-chunk-assets [cx cy])]
+    (image :world asset)))
+
 (defn- visible-chunks [model camera]
   (filter #(relief/intersects? camera %) (:chunks model)))
 
@@ -82,6 +90,31 @@
 (defn bridge-banks [scenery]
   (when (global? scenery) (:bridge-cells (scene scenery))))
 
+(def world-restore-cells
+  (delay
+    (let [model (atlas-for-world)]
+      (into (:bridge-cells model #{}) (mapcat :restore (:chunks model))))))
+
+(def ^:private aged-deck
+  (memoize
+   (fn [revision asset]
+     (let [^BufferedImage source (image revision asset)
+           w (.getWidth source) h (.getHeight source)
+           result (BufferedImage. w h BufferedImage/TYPE_INT_ARGB_PRE)
+           ^ints pixels (.getRGB source 0 0 w h nil 0 w)]
+       (dotimes [y h]
+         (dotimes [x w]
+           (let [i (+ x (* y w))
+                 color (aget pixels i)
+                 a (bit-and 0xFF000000 color)
+                 delta (- (mod (hash [asset (quot x 5) (quot y 3)]) 17) 8)
+                 channel #(min 255 (max 0 (+ delta (bit-and 255 (unsigned-bit-shift-right color %)))))]
+             (when (not (zero? a))
+               (aset-int pixels i (unchecked-int (bit-or a (bit-shift-left (channel 16) 16)
+                                                        (bit-shift-left (channel 8) 8) (channel 0))))))))
+       (.setRGB result 0 0 w h pixels 0 w)
+       result))))
+
 (defn draw! [^Graphics2D g camera scenery]
   (when-let [{:keys [parts structure decks] :as model} (scene scenery)]
     (doseq [{:keys [asset x y width height] :as part} (if (global? scenery)
@@ -89,7 +122,10 @@
                                                  [(get-in @natural-atlas [:fall :structure])])
                                          (cond-> (vec parts) structure (conj structure)))
             :when (relief/intersects? camera part)]
-      (.drawImage g ^BufferedImage (image (revision scenery) asset)
+      (.drawImage g ^BufferedImage (if (and config/final-polish? (< y 3648)
+                                            (.startsWith (name asset) "river-bridge-"))
+                                     (aged-deck (revision scenery) asset)
+                                     (image (revision scenery) asset))
                   (int x) (int y) (int width) (int height) nil))))
 
 (defn foreground [scenery camera]
@@ -121,7 +157,11 @@
     (.setColor g falling)
     (dotimes [i 20]
       (let [t (mod (+ (* i 17) (* phase 6)) (max 1 (- h 4)))]
-        (.fillRect g (int (+ x (mod (+ (* i 13) (- t)) w))) (int (+ y t)) 2 (+ 3 (mod i 5)))))
+        (if config/final-polish?
+          (let [u (+ x 1 (mod (+ (* i 13) (- t)) (max 1 (- w 3))))]
+            (.drawLine g (int u) (int (+ y t)) (int (+ u (if (even? i) 1 -1)))
+                       (int (+ y t (min (- h t) (+ 1 (mod i 4)))))))
+          (.fillRect g (int (+ x (mod (+ (* i 13) (- t)) w))) (int (+ y t)) 2 (+ 3 (mod i 5))))))
     (.setColor g spray)
     (dotimes [i 22]
       (let [t (mod (+ (* i 11) (* phase 3)) 26)]

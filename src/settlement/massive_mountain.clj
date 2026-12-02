@@ -1,13 +1,14 @@
 (ns settlement.massive-mountain
-  (:require [clojure.edn :as edn]
+  (:require [settlement.config :as config]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]))
 
-(def version (System/getProperty "settlement.world.version"))
+(def version config/world-version)
 (when (#{"6.2" "6.3"} version)
   (throw (ex-info "Archived world version. Use backup/world-v7.0-full." {:version version})))
 
 (def art-version (case version
-                   (nil "6.3.1" "6.3.2" "6.4" "6.4.8" "6.5.2" "7.0") "6_3_1"
+                   (nil "6.3.1" "6.3.2" "6.4" "6.4.8" "6.5.2" "7.0" "7.1" "7.1.1" "7.1.2" "7.1.3" "7.1.4") "6_3_1"
                    nil))
 (def redesigned? (some? art-version))
 (def image-root (str "images/visual_v" (or art-version "6_1") "/"))

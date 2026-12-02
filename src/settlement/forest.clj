@@ -1,8 +1,13 @@
 (ns settlement.forest
   "Opt-in local forest art. Sprite positions and world objects stay authoritative."
-  (:require [clojure.edn :as edn]
+  (:require [settlement.config :as config]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [settlement.forest-ground :as ground]
+            [settlement.forest-library :as library]
+            [settlement.forest-overhaul :as overhaul]
+            [settlement.landscape :as landscape]
+            [settlement.layout :as layout]
             [settlement.relief :as relief])
   (:import [java.awt AlphaComposite Graphics2D]
            [java.awt.image BufferedImage]
@@ -20,8 +25,38 @@
 (def actors {:leaf [13 38] :pine [37 37]})
 
 (def world-options
-  (when (contains? #{nil "6.5.2" "7.0"} (System/getProperty "settlement.world.version"))
+  (when (contains? #{nil "6.5.2" "7.0" "7.1" "7.1.1" "7.1.2" "7.1.3" "7.1.4"} config/world-version)
     {:forest-study :world :forest-revision :polished}))
+
+(def ^:private integrated-prop
+  (memoize
+   (fn [[x y :as position]]
+     (let [site (ground/site position)
+           layer (when-not (layout/initial-objects position)
+                   (overhaul/undergrowth-layer position site))]
+       (cond
+         layer
+        (if (:woodland-sapling? layer)
+          (let [species (quot (overhaul/tree-variant position site) 3)]
+            (library/at-root layer (* 3 species) (+ 32 (* x 64)) (+ 47 (* y 64))))
+          (assoc layer :image (@library/v2-props (:understory-variant layer))))
+
+         (and (nil? site) (not (layout/initial-objects position)) (< y 48)
+              (= :plains (landscape/biome position))
+              (not (layout/road-cells position)) (not (layout/start-area? position))
+              (some ground/site (layout/neighbors position))
+              (not-any? landscape/wet-cells (layout/neighbors position))
+              (< (mod (hash [config/world-seed position :margin]) 17) 3))
+         (let [variant (nth [0 1 6 26 27 31] (mod (hash [position :margin-plant]) 6))]
+           {:kind :woodland-understory :position position :understory-variant variant
+            :image (@library/v2-props variant) :x (+ (* x 64) 16) :y (+ (* y 64) 18)
+            :width 32 :height 32 :foot-y (+ (* y 64) 44)}))))))
+
+(defn extra-prop [scenery position]
+  (when (and config/forest-overhaul? (= :world (:forest-study scenery)))
+    (if config/forest-integrated?
+      (integrated-prop position)
+      (overhaul/undergrowth-layer position (ground/site position)))))
 
 (def ^:private image
   (memoize (fn [revision asset]
@@ -61,7 +96,9 @@
 (def wind-frame
   (memoize
    (fn [^BufferedImage image wind cut]
-     (let [w (.getWidth image)
+     (if (identical? (.getColorModel image) library/v2-pixel-model)
+       (library/v2-wind-frame image wind cut)
+       (let [w (.getWidth image)
            h (.getHeight image)
            frame (BufferedImage. (+ w 4) h BufferedImage/TYPE_INT_ARGB_PRE)
            g (.createGraphics frame)
@@ -71,7 +108,7 @@
          (.drawImage g image dx 0 (+ dx w) cut 0 0 w cut nil)
          (.drawImage g image 2 cut (+ 2 w) h 0 cut w h nil)
          (finally (.dispose g)))
-       frame))))
+         frame)))))
 
 (def ^:private trees #{:tree :tree-tall :tree-small :broadleaf-tree :autumn-tree})
 (def ^:private props {:forest-fern :fern :fern :fern :stump :stump :fallen-tree :fallen-tree
@@ -90,14 +127,38 @@
       (< variation 4) "pine-young"
       :else (str "pine-" variant))))
 
-(defn decorate [scenery {:keys [kind position x width height foot-y] :as layer}]
+(def ^:private integrated-tree
+  (memoize
+   (fn [site [x y :as p]]
+     (let [base (overhaul/tree-variant p site)
+           base-age (mod base 3)
+           maturity (if (and (zero? base-age) (not= 4 (quot base 3))
+                             (not= 0 (mod (hash [p :seedling]) 3)))
+                      1 base-age)
+           variant (+ (* (quot base 3) 3) maturity)
+           jitter (- (mod (hash [config/world-seed p :root]) 13) 6)]
+       (library/at-root {} variant (+ (* x 64) 32 jitter)
+                        (+ (* y 64) 55 (- (mod (hash [p :foot]) 7) 3)))))))
+
+(defn decorate [scenery {:keys [kind position x width height foot-y woodland-sapling?] :as layer}]
   (let [[mode revision] (options scenery)
-        site (when (and mode position (or (trees kind) (props kind)))
+        site (when (and mode position (not woodland-sapling?) (or (trees kind) (props kind)))
                (if (= :world mode)
                  (ground/crown-site position)
                  (when (contains? (:cells (@studies mode)) position) mode)))]
     (if site
       (cond
+        (and (trees kind) config/forest-integrated? (= :world mode) (overhaul/north? position))
+        (if (:resource-tree? layer)
+          (merge layer (integrated-tree site position))
+          (let [[cx cy] position
+                variant (* 3 (quot (overhaul/tree-variant position site) 3))]
+            (library/at-root (assoc layer :woodland-sapling? true) variant
+                             (+ 32 (* 64 cx)) (+ 49 (* 64 cy)))))
+
+        (and (trees kind) config/forest-overhaul? (= :world mode) (overhaul/north? position))
+        (overhaul/decorate-tree site layer)
+
         (trees kind)
         (let [asset (tree-asset site revision position)
               ^BufferedImage sprite (image revision asset)

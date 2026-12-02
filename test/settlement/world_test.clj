@@ -138,7 +138,8 @@
 
 (deftest large-world-resource-distribution-test
   (let [trees (for [[p kind] world/initial-objects :when (= kind :tree)] p)
-        rocks (for [[p kind] world/initial-objects :when (= kind :stone)] p)]
+        sources (clojure.set/map-invert (:relocations layout/mountain-region))
+        rocks (for [[p kind] world/initial-objects :when (= kind :stone)] (get sources p p))]
     (is (> (count (filter layout/forest? trees)) (* 0.6 (count trees))))
     (is (> (count (filter layout/rocky? rocks)) (* 0.6 (count rocks)))))
   (is (= layout/decorations (layout/generate-decorations)))
